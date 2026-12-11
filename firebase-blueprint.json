@@ -372,7 +372,7 @@
         "defaultLanguage": { "type": "string", "enum": ["bn", "en"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "siteName", "tagline", "supportEmail", "supportPhone", "defaultLanguage", "updatedAt"]
+      "required": ["id", "siteName", "tagline", "defaultLanguage", "updatedAt"]
     }
   },
   "firestore": {

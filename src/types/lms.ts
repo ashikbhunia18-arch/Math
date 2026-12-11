@@ -341,8 +341,8 @@ export interface WebsiteSettings {
   siteName: string;
   tagline: string;
   taglineBn?: string;
-  supportEmail: string;
-  supportPhone: string;
+  supportEmail?: string;
+  supportPhone?: string;
   officeAddress?: string;
   defaultLanguage: Language;
   updatedAt?: unknown;

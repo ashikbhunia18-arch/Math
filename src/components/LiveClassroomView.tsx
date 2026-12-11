@@ -32,6 +32,7 @@ import {
   Send,
   ShieldCheck,
   SwitchCamera,
+  Trash2,
   Upload,
   Users,
   Video,
@@ -1945,9 +1946,28 @@ export function LiveClassroomView({
                   key={d.id}
                   className="p-3 rounded-xl bg-[#F4F6FA] border border-slate-200 text-xs"
                 >
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 mb-0.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 mb-0.5 gap-2">
                     <span className="font-semibold text-[#0A1633]">{d.userName}</span>
-                    <span className="uppercase font-mono-num">{d.status}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="uppercase font-mono-num">{d.status}</span>
+                      {(isAdmin || d.userId === user.uid) && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await deleteDoc(doc(db, 'doubts', d.id));
+                            } catch (err) {
+                              setErrorMsg(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="text-red-600 hover:text-red-700"
+                          aria-label="Delete doubt"
+                          title={lang === 'bn' ? 'ডাউট মুছুন' : 'Delete doubt'}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="font-bold text-[#0A1633]">{d.title}</div>
                   <p className="text-slate-600 mt-1">{d.questionText}</p>

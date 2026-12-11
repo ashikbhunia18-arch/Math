@@ -43,36 +43,6 @@ interface HomePageProps {
   onNavigate: (view: 'dashboard' | 'all_courses' | 'free_classes' | 'live_classes' | 'support' | 'admin_dashboard') => void;
 }
 
-const REVIEWS = [
-  {
-    name: 'সৌম্যজিৎ মুখার্জি · Class 10',
-    nameEn: 'Soumyajit Mukherjee · Class 10',
-    school: 'WB Board Mathematics Batch',
-    before: 'ত্রিকোণমিতি ও জ্যামিতিতে নিয়মিত সমস্যা হতো।',
-    beforeEn: 'Struggled with trigonometry and geometry proofs before joining.',
-    outcome: 'লাইভ ক্লাস ও রেকর্ডিং দেখে মাধ্যমিকে গণিতে ৯৬% নম্বর পেয়েছি।',
-    outcomeEn: 'Scored 96% in Mathematics using live classrooms and instant chapter recordings.',
-  },
-  {
-    name: 'আনুষ্কা দাস · Class 12',
-    nameEn: 'Anushka Das · Class 12',
-    school: 'Higher Secondary Science',
-    before: 'অনলাইন ক্লাসে ডাউট সমাধানের সুযোগ পেতাম না।',
-    beforeEn: 'Lacked direct feedback on numerical physics problems.',
-    outcome: 'ছবি আপলোড করে ডাউট সেকশনে কয়েক ঘণ্টার মধ্যে সমাধান পেয়ে গেছি।',
-    outcomeEn: 'Doubt Section image uploads gave me step-by-step teacher solutions the same day.',
-  },
-  {
-    name: 'রিহান চৌধুরী · Class 8',
-    nameEn: 'Rihan Chowdhury · Class 8',
-    school: 'Foundation Math & Science',
-    before: 'নিজস্ব গতিতে পুরনো ক্লাস রিভিশন করতে অসুবিধা হতো।',
-    beforeEn: 'Needed a calm, distraction-free place to revise lessons on mobile.',
-    outcome: 'অধ্যায়ভিত্তিক পিডিএফ নোটস এবং প্রাইভেট ভিডিও প্লেয়ার পড়াশোনা অনেক সহজ করেছে।',
-    outcomeEn: 'Chapter-wise PDF notes and distraction-free video lessons built daily consistency.',
-  },
-];
-
 export function HomePage({
   lang,
   onToggleLang,
@@ -271,8 +241,8 @@ export function HomePage({
                   <span className="flex items-center gap-2 font-medium">
                     <ShieldCheck className="w-4 h-4 text-blue-300" />
                     {lang === 'bn'
-                      ? 'সুরক্ষিত নিজস্ব ভিডিও হোস্টিং এবং LiveKit লাইভ ক্লাসরুম'
-                      : 'Private Encrypted Video Hosting & LiveKit Classrooms'}
+                      ? 'সুরক্ষিত নিজস্ব ভিডিও হোস্টিং এবং ইনবিল্ট লাইভ ক্লাসরুম'
+                      : 'Private Video Hosting & Inbuilt Live Classrooms'}
                   </span>
                 </div>
               </div>
@@ -503,63 +473,35 @@ export function HomePage({
         </div>
       </section>
 
-      {/* Student Reviews & Announcements */}
-      <section className="bg-white border-t border-slate-200 py-14">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-12">
-          <div>
-            <h2 className="font-display text-2xl font-bold text-[#0A1633] mb-6">
-              {t(lang, 'studentReviewsTitle')}
+      {/* Announcements */}
+      {announcements.filter((a) => a.isPublished).length > 0 && (
+        <section className="bg-white border-t border-slate-200 py-14">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6">
+            <h2 className="font-display text-2xl font-bold text-[#0A1633] mb-5 flex items-center gap-2">
+              <BellRing className="w-5 h-5 text-[#1D4ED8]" />
+              {t(lang, 'announcementsTitle')}
             </h2>
-            <div className="grid md:grid-cols-3 gap-6">
-              {REVIEWS.map((rev, idx) => (
-                <div key={idx} className="bg-[#F4F6FA] border border-slate-200 rounded-xl p-6 flex flex-col justify-between">
-                  <div className="space-y-3">
-                    <p className="text-xs text-slate-500">
-                      {lang === 'bn' ? rev.before : rev.beforeEn}
-                    </p>
-                    <p className="text-sm font-medium text-[#0A1633] leading-relaxed">
-                      “{lang === 'bn' ? rev.outcome : rev.outcomeEn}”
-                    </p>
-                  </div>
-                  <div className="mt-5 pt-4 border-t border-slate-200">
-                    <div className="text-sm font-bold text-[#0A1633]">
-                      {lang === 'bn' ? rev.name : rev.nameEn}
+            <div className="grid md:grid-cols-2 gap-4">
+              {announcements
+                .filter((a) => a.isPublished)
+                .slice(0, 4)
+                .map((ann) => (
+                  <div key={ann.id} className="border border-slate-200 rounded-xl p-5 bg-[#F4F6FA]">
+                    <div className="text-xs text-[#1D4ED8] font-semibold mb-1">
+                      {ann.isPinned ? (lang === 'bn' ? 'গুরুত্বপূর্ণ বিজ্ঞপ্তি' : 'Pinned Notice') : (lang === 'bn' ? 'বিজ্ঞপ্তি' : 'Announcement')}
                     </div>
-                    <div className="text-xs text-slate-500">{rev.school}</div>
+                    <h3 className="text-base font-bold text-[#0A1633] mb-1.5">
+                      {lang === 'bn' && ann.titleBn ? ann.titleBn : ann.title}
+                    </h3>
+                    <p className="text-sm text-slate-600 leading-relaxed">
+                      {lang === 'bn' && ann.bodyBn ? ann.bodyBn : ann.body}
+                    </p>
                   </div>
-                </div>
-              ))}
+                ))}
             </div>
           </div>
-
-          {announcements.filter((a) => a.isPublished).length > 0 && (
-            <div>
-              <h2 className="font-display text-2xl font-bold text-[#0A1633] mb-5 flex items-center gap-2">
-                <BellRing className="w-5 h-5 text-[#1D4ED8]" />
-                {t(lang, 'announcementsTitle')}
-              </h2>
-              <div className="grid md:grid-cols-2 gap-4">
-                {announcements
-                  .filter((a) => a.isPublished)
-                  .slice(0, 4)
-                  .map((ann) => (
-                    <div key={ann.id} className="border border-slate-200 rounded-xl p-5 bg-[#F4F6FA]">
-                      <div className="text-xs text-[#1D4ED8] font-semibold mb-1">
-                        {ann.isPinned ? (lang === 'bn' ? 'গুরুত্বপূর্ণ বিজ্ঞপ্তি' : 'Pinned Notice') : (lang === 'bn' ? 'বিজ্ঞপ্তি' : 'Announcement')}
-                      </div>
-                      <h3 className="text-base font-bold text-[#0A1633] mb-1.5">
-                        {lang === 'bn' && ann.titleBn ? ann.titleBn : ann.title}
-                      </h3>
-                      <p className="text-sm text-slate-600 leading-relaxed">
-                        {lang === 'bn' && ann.bodyBn ? ann.bodyBn : ann.body}
-                      </p>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Contact Information & Footer */}
       <footer id="contact" className="bg-[#0A1633] text-slate-300">
@@ -576,18 +518,34 @@ export function HomePage({
           <div>
             <h3 className="text-sm font-bold text-white mb-3">{t(lang, 'contactTitle')}</h3>
             <div className="space-y-2 text-xs">
-              <div className="flex items-center gap-2">
-                <Mail className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>{settings?.supportEmail || 'support@nextstep.edu.in'}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Phone className="w-4 h-4 text-blue-400 shrink-0" />
-                <span className="font-mono-num">{settings?.supportPhone || '+91 98000 00065'}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <MapPin className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>{settings?.officeAddress || 'Kolkata, West Bengal, India'}</span>
-              </div>
+              {(settings ? settings.supportEmail?.trim() : ADMIN_EMAIL) && (
+                <div className="flex items-center gap-2">
+                  <Mail className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{settings ? settings.supportEmail?.trim() : ADMIN_EMAIL}</span>
+                </div>
+              )}
+              {settings?.supportPhone?.trim() && (
+                <div className="flex items-center gap-2">
+                  <Phone className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span className="font-mono-num">{settings.supportPhone.trim()}</span>
+                </div>
+              )}
+              {settings?.officeAddress?.trim() && (
+                <div className="flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{settings.officeAddress.trim()}</span>
+                </div>
+              )}
+              {!settings?.supportEmail?.trim() &&
+                !settings?.supportPhone?.trim() &&
+                !settings?.officeAddress?.trim() &&
+                settings && (
+                  <p className="text-slate-400">
+                    {lang === 'bn'
+                      ? 'সহায়তার জন্য সাপোর্ট টিকেট ব্যবহার করুন।'
+                      : 'Use the in-app Support section to reach us.'}
+                  </p>
+                )}
             </div>
           </div>
 

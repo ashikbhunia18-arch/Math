@@ -362,14 +362,14 @@ service cloud.firestore {
     }
 
     function isValidSettings(data) {
-      return data.keys().hasAll(['id', 'siteName', 'tagline', 'supportEmail', 'supportPhone', 'defaultLanguage', 'updatedAt'])
+      return data.keys().hasAll(['id', 'siteName', 'tagline', 'defaultLanguage', 'updatedAt'])
         && data.keys().hasOnly(['id', 'siteName', 'tagline', 'taglineBn', 'supportEmail', 'supportPhone', 'officeAddress', 'defaultLanguage', 'updatedAt'])
         && isValidId(data.id)
         && data.siteName is string && data.siteName.size() >= 2 && data.siteName.size() <= 80
         && data.tagline is string && data.tagline.size() >= 2 && data.tagline.size() <= 160
         && isOptString(data, 'taglineBn', 200)
-        && data.supportEmail is string && data.supportEmail.size() >= 3 && data.supportEmail.size() <= 160
-        && data.supportPhone is string && data.supportPhone.size() >= 3 && data.supportPhone.size() <= 40
+        && isOptString(data, 'supportEmail', 160)
+        && isOptString(data, 'supportPhone', 40)
         && isOptString(data, 'officeAddress', 300)
         && data.defaultLanguage in ['bn', 'en']
         && data.updatedAt is timestamp;
@@ -701,7 +701,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['questionText', 'imageUrl', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(doubtId) && isAdmin();
+      allow delete: if isValidId(doubtId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
     }
 
     // 10. doubt_replies
@@ -720,7 +720,7 @@ service cloud.firestore {
           (incoming().senderRole == 'student' && get(/databases/$(database)/documents/doubts/$(incoming().doubtId)).data.userId == request.auth.uid)
         );
       allow update: if false;
-      allow delete: if isValidId(replyId) && isAdmin();
+      allow delete: if isValidId(replyId) && (isAdmin() || (isSignedIn() && (existing().ownerId == request.auth.uid || get(/databases/$(database)/documents/doubts/$(existing().doubtId)).data.userId == request.auth.uid)));
     }
 
     // 11. support_tickets

@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -220,13 +221,24 @@ export function AdminPanel({
   const [aPinned, setAPinned] = useState(true);
 
   // Settings
-  const [sSiteName, setSSiteName] = useState(settings?.siteName || 'NEXT STEP');
-  const [sTagline, setSTagline] = useState(settings?.tagline || 'Your Learning, Your Future.');
-  const [sTaglineBn, setSTaglineBn] = useState(settings?.taglineBn || 'তোমার শিক্ষা, তোমার ভবিষ্যৎ।');
-  const [sEmail, setSEmail] = useState(settings?.supportEmail || 'support@nextstep.edu.in');
-  const [sPhone, setSPhone] = useState(settings?.supportPhone || '+91 98000 00065');
-  const [sAddress, setSAddress] = useState(settings?.officeAddress || 'Kolkata, West Bengal, India');
-  const [sDefaultLang, setSDefaultLang] = useState<Language>(settings?.defaultLanguage || 'bn');
+  const [sSiteName, setSSiteName] = useState(settings?.siteName ?? 'NEXT STEP');
+  const [sTagline, setSTagline] = useState(settings?.tagline ?? 'Your Learning, Your Future.');
+  const [sTaglineBn, setSTaglineBn] = useState(settings?.taglineBn ?? 'তোমার শিক্ষা, তোমার ভবিষ্যৎ।');
+  const [sEmail, setSEmail] = useState(settings?.supportEmail ?? ADMIN_EMAIL);
+  const [sPhone, setSPhone] = useState(settings?.supportPhone ?? '');
+  const [sAddress, setSAddress] = useState(settings?.officeAddress ?? '');
+  const [sDefaultLang, setSDefaultLang] = useState<Language>(settings?.defaultLanguage ?? 'bn');
+
+  useEffect(() => {
+    if (!settings) return;
+    setSSiteName(settings.siteName ?? 'NEXT STEP');
+    setSTagline(settings.tagline ?? 'Your Learning, Your Future.');
+    setSTaglineBn(settings.taglineBn ?? '');
+    setSEmail(settings.supportEmail ?? '');
+    setSPhone(settings.supportPhone ?? '');
+    setSAddress(settings.officeAddress ?? '');
+    setSDefaultLang(settings.defaultLanguage ?? 'bn');
+  }, [settings]);
 
   useEffect(() => {
     if (courses.length > 0) {
@@ -995,6 +1007,31 @@ export function AdminPanel({
     setDoubtReplyText('');
     setDoubtSolFile(null);
     setStatusMsg('Doubt reply sent and student notified.');
+  };
+
+  const handleDeleteDoubt = async (d: Doubt) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    const key = `doubt:${d.id}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    try {
+      const repSnap = await getDocs(
+        query(collection(db, 'doubt_replies'), where('doubtId', '==', d.id), limit(100)),
+      ).catch(() => null);
+      if (repSnap) {
+        await Promise.all(
+          repSnap.docs.map((repDoc) => deleteDoc(doc(db, 'doubt_replies', repDoc.id)).catch(() => {})),
+        );
+      }
+      await deleteDoc(doc(db, 'doubts', d.id));
+      if (activeDoubt?.id === d.id) setActiveDoubt(null);
+      setConfirmDeleteKey(null);
+      setStatusMsg(`Doubt "${d.title}" deleted.`);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : 'Failed to delete doubt.');
+    } finally {
+      setDeletingKey(null);
+    }
   };
 
   const handleUploadMaterial = async (e: React.FormEvent) => {
@@ -2011,7 +2048,7 @@ export function AdminPanel({
                       <img src={d.imageUrl} alt="Student doubt" className="mt-2 max-h-40 rounded-lg border border-slate-200 object-contain" />
                     )}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       onClick={() => setActiveDoubt(activeDoubt?.id === d.id ? null : d)}
                       className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
@@ -2024,6 +2061,34 @@ export function AdminPanel({
                         className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 text-xs font-semibold"
                       >
                         Mark Resolved
+                      </button>
+                    )}
+                    {confirmDeleteKey === `doubt:${d.id}` ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingKey === `doubt:${d.id}`}
+                          onClick={() => handleDeleteDoubt(d)}
+                          className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          {deletingKey === `doubt:${d.id}` ? 'Deleting...' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingKey === `doubt:${d.id}`}
+                          onClick={() => setConfirmDeleteKey(null)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold"
+                        >
+                          Cancel
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteKey(`doubt:${d.id}`)}
+                        className="px-2.5 py-1.5 rounded-lg border border-red-200 bg-white text-red-600 hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
                       </button>
                     )}
                   </div>
@@ -2342,36 +2407,104 @@ export function AdminPanel({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                await setDoc(doc(db, 'settings', 'main'), {
-                  id: 'main',
-                  siteName: sSiteName,
-                  tagline: sTagline,
-                  taglineBn: sTaglineBn,
-                  supportEmail: sEmail,
-                  supportPhone: sPhone,
-                  officeAddress: sAddress,
-                  defaultLanguage: sDefaultLang,
-                  updatedAt: serverTimestamp(),
-                });
-                setStatusMsg('Website settings saved.');
+                setErrMsg('');
+                setStatusMsg('');
+                try {
+                  await setDoc(doc(db, 'settings', 'main'), {
+                    id: 'main',
+                    siteName: (sSiteName.trim() || 'NEXT STEP').slice(0, 80),
+                    tagline: (sTagline.trim() || 'Your Learning, Your Future.').slice(0, 160),
+                    taglineBn: sTaglineBn.trim().slice(0, 200),
+                    supportEmail: sEmail.trim().slice(0, 160),
+                    supportPhone: sPhone.trim().slice(0, 40),
+                    officeAddress: sAddress.trim().slice(0, 300),
+                    defaultLanguage: sDefaultLang,
+                    updatedAt: serverTimestamp(),
+                  });
+                  setStatusMsg(
+                    lang === 'bn'
+                      ? 'ওয়েবসাইট সেটিংস সফলভাবে আপডেট করা হয়েছে!'
+                      : 'Website settings saved successfully.',
+                  );
+                } catch (err) {
+                  setErrMsg(err instanceof Error ? err.message : 'Failed to update settings.');
+                }
               }}
               className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-xs"
             >
               <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admSettings')}</h1>
               <div className="grid sm:grid-cols-2 gap-3">
-                <input value={sSiteName} onChange={(e) => setSSiteName(e.target.value)} placeholder="Site Name" className="px-3 py-2 rounded-lg border border-slate-300" />
-                <select value={sDefaultLang} onChange={(e) => setSDefaultLang(e.target.value as Language)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
-                  <option value="bn">Default: Bengali (বাংলা)</option>
-                  <option value="en">Default: English</option>
-                </select>
-                <input value={sTagline} onChange={(e) => setSTagline(e.target.value)} placeholder="Tagline (English)" className="px-3 py-2 rounded-lg border border-slate-300" />
-                <input value={sTaglineBn} onChange={(e) => setSTaglineBn(e.target.value)} placeholder="Tagline (Bengali)" className="px-3 py-2 rounded-lg border border-slate-300" />
-                <input value={sEmail} onChange={(e) => setSEmail(e.target.value)} placeholder="Support Email" className="px-3 py-2 rounded-lg border border-slate-300" />
-                <input value={sPhone} onChange={(e) => setSPhone(e.target.value)} placeholder="Support Phone" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Site Name</label>
+                  <input value={sSiteName} onChange={(e) => setSSiteName(e.target.value)} placeholder="NEXT STEP" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Default Language</label>
+                  <select value={sDefaultLang} onChange={(e) => setSDefaultLang(e.target.value as Language)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                    <option value="bn">Default: Bengali (বাংলা)</option>
+                    <option value="en">Default: English</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Tagline (English)</label>
+                  <input value={sTagline} onChange={(e) => setSTagline(e.target.value)} placeholder="Tagline (English)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Tagline (Bengali)</label>
+                  <input value={sTaglineBn} onChange={(e) => setSTaglineBn(e.target.value)} placeholder="Tagline (Bengali)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {lang === 'bn' ? 'যোগাযোগের Gmail / ইমেইল (ঐচ্ছিক)' : 'Contact Gmail / Email (Optional)'}
+                  </label>
+                  <input
+                    type="email"
+                    value={sEmail}
+                    onChange={(e) => setSEmail(e.target.value)}
+                    placeholder="yourname@gmail.com (খালি রাখতে পারেন)"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-semibold text-slate-700">
+                      {lang === 'bn' ? 'ফোন নম্বর (ঐচ্ছিক — চাইলে খালি রাখুন)' : 'Phone Number (Optional)'}
+                    </label>
+                    {sPhone.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setSPhone('')}
+                        className="text-[11px] font-semibold text-red-600 hover:underline"
+                      >
+                        {lang === 'bn' ? 'নম্বর মুছুন' : 'Clear'}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    value={sPhone}
+                    onChange={(e) => setSPhone(e.target.value)}
+                    placeholder={
+                      lang === 'bn'
+                        ? 'এখন না রাখতে চাইলে খালি রাখুন (পরে যোগ করতে পারবেন)'
+                        : 'Leave blank if you do not want a phone number yet'
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                  />
+                </div>
               </div>
-              <input value={sAddress} onChange={(e) => setSAddress(e.target.value)} placeholder="Office Address" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'ঠিকানা (ঐচ্ছিক)' : 'Office Address (Optional)'}
+                </label>
+                <input
+                  value={sAddress}
+                  onChange={(e) => setSAddress(e.target.value)}
+                  placeholder={lang === 'bn' ? 'ঠিকানা (না রাখতে চাইলে খালি রাখুন)' : 'Address (optional)'}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                />
+              </div>
               <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
-                Save Settings
+                {lang === 'bn' ? 'সেটিংস সেভ করুন' : 'Save Settings'}
               </button>
             </form>
 

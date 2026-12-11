@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   collection,
+  deleteDoc,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -9,11 +11,12 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
-import { CheckCircle2, ImagePlus, MessageSquare, Send } from 'lucide-react';
+import { CheckCircle2, ImagePlus, MessageSquare, Send, Trash2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase/client';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
+  ADMIN_EMAIL,
   type Chapter,
   type Course,
   type Doubt,
@@ -42,7 +45,10 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
   const [replies, setReplies] = useState<DoubtReply[]>([]);
   const [replyText, setReplyText] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  const isAdmin = user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
   const courseChapters = chapters.filter((c) => c.courseId === courseId);
 
   useEffect(() => {
@@ -162,6 +168,36 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
       setReplyText('');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `doubt_replies/${replyId}`);
+    }
+  };
+
+  const handleDeleteDoubt = async (dbt: Doubt) => {
+    if (!isAdmin && dbt.userId !== user.uid) return;
+    setDeletingId(dbt.id);
+    setErrorMsg('');
+    try {
+      const repSnap = await getDocs(
+        query(
+          collection(db, 'doubt_replies'),
+          where('ownerId', '==', dbt.userId),
+          where('doubtId', '==', dbt.id),
+          limit(100),
+        ),
+      ).catch(() => null);
+      if (repSnap) {
+        await Promise.all(
+          repSnap.docs.map((repDoc) => deleteDoc(doc(db, 'doubt_replies', repDoc.id)).catch(() => {})),
+        );
+      }
+      await deleteDoc(doc(db, 'doubts', dbt.id));
+      if (selectedDoubt?.id === dbt.id) {
+        setSelectedDoubt(null);
+      }
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -303,18 +339,59 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
                     <h3 className="text-sm font-bold text-[#0A1633]">{dbt.title}</h3>
                     <p className="text-xs text-slate-600 mt-1">{dbt.questionText}</p>
                   </div>
-                  <span
-                    className={`text-xs font-semibold shrink-0 flex items-center gap-1 ${
-                      dbt.status === 'resolved'
-                        ? 'text-emerald-700'
-                        : dbt.status === 'answered'
-                          ? 'text-[#1D4ED8]'
-                          : 'text-amber-700'
-                    }`}
-                  >
-                    {dbt.status === 'resolved' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                    {dbt.status}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`text-xs font-semibold flex items-center gap-1 ${
+                        dbt.status === 'resolved'
+                          ? 'text-emerald-700'
+                          : dbt.status === 'answered'
+                            ? 'text-[#1D4ED8]'
+                            : 'text-amber-700'
+                      }`}
+                    >
+                      {dbt.status === 'resolved' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                      {dbt.status}
+                    </span>
+
+                    {(isAdmin || dbt.userId === user.uid) && (
+                      <div onClick={(e) => e.stopPropagation()} className="flex items-center gap-1">
+                        {confirmDeleteId === dbt.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={deletingId === dbt.id}
+                              onClick={() => handleDeleteDoubt(dbt)}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-semibold disabled:opacity-50"
+                            >
+                              {deletingId === dbt.id
+                                ? t(lang, 'loading')
+                                : lang === 'bn'
+                                  ? 'নিশ্চিত'
+                                  : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingId === dbt.id}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 text-[11px] font-semibold"
+                            >
+                              {lang === 'bn' ? 'বাতিল' : 'Cancel'}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(dbt.id)}
+                            className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 transition-colors"
+                            aria-label="Delete doubt"
+                            title={lang === 'bn' ? 'ডাউট মুছুন' : 'Delete doubt'}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {dbt.imageUrl && (
