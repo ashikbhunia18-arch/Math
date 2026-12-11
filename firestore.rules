@@ -617,7 +617,8 @@ service cloud.firestore {
         allow delete: if isValidId(peerId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
 
         match /adminCandidates/{candId} {
-          allow get, list: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow get: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow list: if isValidId(liveClassId) && isValidId(peerId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
           allow create: if isValidId(candId)
             && isAdmin()
             && incoming().keys().hasAll(['candidate', 'createdAt'])
@@ -631,7 +632,8 @@ service cloud.firestore {
         }
 
         match /studentCandidates/{candId} {
-          allow get, list: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow get: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow list: if isValidId(liveClassId) && isValidId(peerId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
           allow create: if isValidId(candId)
             && isSignedIn()
             && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid

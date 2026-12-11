@@ -71,8 +71,28 @@ interface LiveClassroomViewProps {
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:openrelay.metered.ca:80' },
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
 
 interface AdminPeerEntry {
@@ -164,6 +184,8 @@ export function LiveClassroomView({
 
   // Student Receiver WebRTC state (strictly watch & listen only — zero camera/mic)
   const studentVideoRef = useRef<HTMLVideoElement | null>(null);
+  const studentRemoteStreamRef = useRef<MediaStream | null>(null);
+  const studentMutedRef = useRef(false);
   const [studentConnState, setStudentConnState] = useState<
     'idle' | 'connecting' | 'connected' | 'reconnecting'
   >('idle');
@@ -484,6 +506,20 @@ export function LiveClassroomView({
     }
   }, [isAdmin, mediaReady, isFullScreen, isScreenSharing]);
 
+  // Keep student remote stream attached across fullscreen/layout switches
+  useEffect(() => {
+    if (!isAdmin && studentHasStream && studentVideoRef.current && studentRemoteStreamRef.current) {
+      const videoEl = studentVideoRef.current;
+      if (videoEl.srcObject !== studentRemoteStreamRef.current) {
+        videoEl.srcObject = studentRemoteStreamRef.current;
+      }
+      videoEl.muted = studentMutedRef.current;
+      if (videoEl.paused) {
+        videoEl.play().catch(() => {});
+      }
+    }
+  }, [isAdmin, studentHasStream, isFullScreen]);
+
   const explainMediaError = (err: unknown): string => {
     const name = err instanceof Error ? err.name : '';
     const msg = err instanceof Error ? err.message : String(err);
@@ -595,6 +631,16 @@ export function LiveClassroomView({
           entry.audioSender.replaceTrack(aTrack).catch(() => {});
         }
       });
+
+      // If live class was already 'live' (e.g. admin reconnected after refresh), rotate sessionId
+      // so currently waiting students re-handshake cleanly with the fresh camera/mic stream.
+      if (liveState.status === 'live' && adminPeersRef.current.size === 0) {
+        const refreshedSessionId = `sess_${Date.now().toString(36)}`;
+        updateDoc(doc(db, 'live_classes', liveClass.id), {
+          sessionId: refreshedSessionId,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
 
       return stream;
     } catch (err) {
@@ -835,125 +881,146 @@ export function LiveClassroomView({
       setConnectedStudentsCount(count);
     };
 
-    const unsubPeers = onSnapshot(peersQuery, (snap) => {
-      const stream = localStreamRef.current;
-      if (!stream) return;
+    const unsubPeers = onSnapshot(
+      peersQuery,
+      (snap) => {
+        const stream = localStreamRef.current;
+        if (!stream) return;
 
-      snap.docs.forEach(async (peerDoc) => {
-        const peerData = peerDoc.data() as {
-          id: string;
-          state: string;
-          answer?: RTCSessionDescriptionInit;
-        };
-        const peerId = peerData.id;
+        snap.docs.forEach(async (peerDoc) => {
+          const peerData = peerDoc.data() as {
+            id: string;
+            state: string;
+            answer?: RTCSessionDescriptionInit;
+          };
+          const peerId = peerData.id;
 
-        if (peerData.state !== 'waiting' || adminPeersRef.current.has(peerId)) {
-          return;
-        }
+          if (peerData.state !== 'waiting' || adminPeersRef.current.has(peerId)) {
+            return;
+          }
 
-        const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-        let videoSender: RTCRtpSender | undefined;
-        let audioSender: RTCRtpSender | undefined;
+          const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+          let videoSender: RTCRtpSender | undefined;
+          let audioSender: RTCRtpSender | undefined;
 
-        const audioTrack = stream.getAudioTracks()[0];
-        if (audioTrack) {
-          audioSender = pc.addTrack(audioTrack, stream);
-        }
-        const activeVideoTrack =
-          isScreenSharingRef.current && screenStreamRef.current
-            ? screenStreamRef.current.getVideoTracks()[0]
-            : stream.getVideoTracks()[0];
-        if (activeVideoTrack) {
-          videoSender = pc.addTrack(activeVideoTrack, stream);
-        }
+          const audioTrack = stream.getAudioTracks()[0];
+          if (audioTrack) {
+            audioSender = pc.addTrack(audioTrack, stream);
+          }
+          const activeVideoTrack =
+            isScreenSharingRef.current && screenStreamRef.current
+              ? screenStreamRef.current.getVideoTracks()[0]
+              : stream.getVideoTracks()[0];
+          if (activeVideoTrack) {
+            videoSender = pc.addTrack(activeVideoTrack, stream);
+          }
 
-        const entry: AdminPeerEntry = {
-          pc,
-          videoSender,
-          audioSender,
-          unsubDoc: () => {},
-          unsubCand: () => {},
-          pendingCandidates: [],
-          remoteSet: false,
-          addedCandIds: new Set(),
-        };
-        adminPeersRef.current.set(peerId, entry);
+          const entry: AdminPeerEntry = {
+            pc,
+            videoSender,
+            audioSender,
+            unsubDoc: () => {},
+            unsubCand: () => {},
+            pendingCandidates: [],
+            remoteSet: false,
+            addedCandIds: new Set(),
+          };
+          adminPeersRef.current.set(peerId, entry);
 
-        pc.onconnectionstatechange = () => {
-          updatePeerCount();
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          const cleanupPeer = () => {
             entry.unsubDoc();
             entry.unsubCand();
             pc.close();
             adminPeersRef.current.delete(peerId);
             updatePeerCount();
-          }
-        };
-        pc.oniceconnectionstatechange = updatePeerCount;
+          };
 
-        pc.onicecandidate = (ev) => {
-          if (!ev.candidate) return;
-          const candId = `ac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          setDoc(
-            doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates', candId),
-            {
-              candidate: ev.candidate.candidate,
-              sdpMid: ev.candidate.sdpMid ?? null,
-              sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
-              createdAt: serverTimestamp(),
-            },
-          ).catch(() => {});
-        };
-
-        entry.unsubDoc = onSnapshot(
-          doc(db, 'live_classes', liveClass.id, 'peers', peerId),
-          async (dSnap) => {
-            if (!dSnap.exists()) return;
-            const d = dSnap.data() as { answer?: RTCSessionDescriptionInit };
-            if (d.answer && !entry.remoteSet) {
-              entry.remoteSet = true;
-              try {
-                await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
-                for (const c of entry.pendingCandidates) {
-                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-                }
-                entry.pendingCandidates = [];
-              } catch {
-                // Ignore race
-              }
+          pc.onconnectionstatechange = () => {
+            updatePeerCount();
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+              cleanupPeer();
             }
-          },
-        );
+          };
+          pc.oniceconnectionstatechange = () => {
+            updatePeerCount();
+            if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+              cleanupPeer();
+            }
+          };
 
-        entry.unsubCand = onSnapshot(
-          collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates'),
-          (cSnap) => {
-            cSnap.docs.forEach((cd) => {
-              if (entry.addedCandIds.has(cd.id)) return;
-              entry.addedCandIds.add(cd.id);
-              const cData = cd.data() as RTCIceCandidateInit;
-              if (entry.remoteSet) {
-                pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
-              } else {
-                entry.pendingCandidates.push(cData);
+          pc.onicecandidate = (ev) => {
+            if (!ev.candidate || !ev.candidate.candidate) return;
+            const candId = `ac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            setDoc(
+              doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates', candId),
+              {
+                candidate: ev.candidate.candidate,
+                sdpMid: ev.candidate.sdpMid ?? null,
+                sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
+                createdAt: serverTimestamp(),
+              },
+            ).catch(() => {});
+          };
+
+          entry.unsubDoc = onSnapshot(
+            doc(db, 'live_classes', liveClass.id, 'peers', peerId),
+            async (dSnap) => {
+              if (!dSnap.exists()) {
+                cleanupPeer();
+                return;
               }
-            });
-          },
-        );
+              const d = dSnap.data() as { answer?: RTCSessionDescriptionInit };
+              if (d.answer && !entry.remoteSet) {
+                entry.remoteSet = true;
+                try {
+                  await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
+                  for (const c of entry.pendingCandidates) {
+                    await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                  }
+                  entry.pendingCandidates = [];
+                } catch {
+                  // Ignore negotiation race
+                }
+              }
+            },
+          );
 
-        try {
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await updateDoc(doc(db, 'live_classes', liveClass.id, 'peers', peerId), {
-            state: 'offered',
-            offer: { type: offer.type, sdp: offer.sdp },
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          setMediaError(err instanceof Error ? err.message : String(err));
-        }
-      });
-    });
+          entry.unsubCand = onSnapshot(
+            collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates'),
+            (cSnap) => {
+              cSnap.docs.forEach((cd) => {
+                if (entry.addedCandIds.has(cd.id)) return;
+                entry.addedCandIds.add(cd.id);
+                const cData = cd.data() as RTCIceCandidateInit;
+                if (entry.remoteSet) {
+                  pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
+                } else {
+                  entry.pendingCandidates.push(cData);
+                }
+              });
+            },
+            (err) => {
+              setMediaError((prev) => prev || err.message);
+            },
+          );
+
+          try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await updateDoc(doc(db, 'live_classes', liveClass.id, 'peers', peerId), {
+              state: 'offered',
+              offer: { type: offer.type, sdp: offer.sdp },
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            setMediaError(err instanceof Error ? err.message : String(err));
+          }
+        });
+      },
+      (err) => {
+        setMediaError(err.message);
+      },
+    );
 
     return () => {
       unsubPeers();
@@ -973,10 +1040,12 @@ export function LiveClassroomView({
     if (isAdmin || !canAccess || liveState.status !== 'live' || !liveState.sessionId) {
       setStudentConnState('idle');
       setStudentHasStream(false);
+      studentRemoteStreamRef.current = null;
       return;
     }
 
     let disposed = false;
+    let streamReceived = false;
     const sessionId = liveState.sessionId;
     const peerId = `p_${user.uid.slice(0, 20)}_${Date.now().toString(36)}_${Math.random()
       .toString(36)
@@ -987,34 +1056,62 @@ export function LiveClassroomView({
     setStudentHasStream(false);
     setNeedsAudioTap(false);
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
     const remoteStream = new MediaStream();
+    studentRemoteStreamRef.current = remoteStream;
     let remoteOfferSet = false;
     const pendingAdminCands: RTCIceCandidateInit[] = [];
     const addedAdminCandIds = new Set<string>();
     let answerSent = false;
+    let peerDocWritten = false;
+    const queuedLocalCands: RTCIceCandidate[] = [];
+    let unsubPeerDoc = () => {};
+    let unsubAdminCands = () => {};
+    let retryTimer: number | null = null;
+    let watchdogTimer: number | null = null;
 
-    pc.ontrack = (event) => {
-      if (disposed) return;
-      const incomingStream =
-        event.streams && event.streams[0] ? event.streams[0] : remoteStream;
-      if (!event.streams || !event.streams[0]) {
-        remoteStream.addTrack(event.track);
-      }
+    const scheduleReconnect = (delayMs: number) => {
+      if (disposed || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        if (!disposed) {
+          setReconnectTick((k) => k + 1);
+        }
+      }, delayMs);
+    };
 
-      const vTracks = incomingStream.getVideoTracks();
-      setStudentHasVideoTrack(vTracks.length > 0);
+    const flushLocalCandidate = (cand: RTCIceCandidate) => {
+      if (disposed || !cand.candidate) return;
+      const candId = `sc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setDoc(
+        doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates', candId),
+        {
+          candidate: cand.candidate,
+          sdpMid: cand.sdpMid ?? null,
+          sdpMLineIndex: cand.sdpMLineIndex ?? null,
+          createdAt: serverTimestamp(),
+        },
+      ).catch(() => {});
+    };
+
+    const attachAndPlayStream = () => {
+      const hasVideo = remoteStream.getVideoTracks().some((tr) => tr.readyState === 'live');
+      setStudentHasVideoTrack(hasVideo);
       setStudentHasStream(true);
       setStudentConnState('connected');
 
       const videoEl = studentVideoRef.current;
-      if (videoEl) {
-        if (videoEl.srcObject !== incomingStream) {
-          videoEl.srcObject = incomingStream;
-        }
-        videoEl.muted = studentMuted;
+      if (!videoEl) return;
+
+      if (videoEl.srcObject !== remoteStream) {
+        videoEl.srcObject = remoteStream;
+      }
+      videoEl.volume = 1;
+      videoEl.muted = studentMutedRef.current;
+
+      if (videoEl.paused) {
         videoEl.play().catch(() => {
           // Browser autoplay policy blocked unmuted playback — fall back to muted + show tap to unmute
+          studentMutedRef.current = true;
           videoEl.muted = true;
           setStudentMuted(true);
           setNeedsAudioTap(true);
@@ -1023,90 +1120,157 @@ export function LiveClassroomView({
       }
     };
 
+    pc.ontrack = (event) => {
+      if (disposed) return;
+      streamReceived = true;
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+
+      if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
+        remoteStream.addTrack(event.track);
+      }
+
+      event.track.onunmute = () => {
+        if (!disposed) attachAndPlayStream();
+      };
+
+      attachAndPlayStream();
+    };
+
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || disposed) return;
-      const candId = `sc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      setDoc(
-        doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates', candId),
-        {
-          candidate: ev.candidate.candidate,
-          sdpMid: ev.candidate.sdpMid ?? null,
-          sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
-          createdAt: serverTimestamp(),
-        },
-      ).catch(() => {});
+      if (!peerDocWritten) {
+        queuedLocalCands.push(ev.candidate);
+        return;
+      }
+      flushLocalCandidate(ev.candidate);
     };
 
     pc.onconnectionstatechange = () => {
       if (disposed) return;
       if (pc.connectionState === 'connected') {
         setStudentConnState('connected');
-      } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+      } else if (pc.connectionState === 'failed') {
         setStudentConnState('reconnecting');
+        scheduleReconnect(2500);
+      } else if (pc.connectionState === 'disconnected') {
+        setStudentConnState('reconnecting');
+        scheduleReconnect(5000);
       }
     };
 
-    // Announce student viewer peer doc to Admin
-    setDoc(peerRef, {
-      id: peerId,
-      userId: user.uid,
-      userName: safeUserName,
-      sessionId,
-      state: 'waiting',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      if (!disposed) setErrorMsg(err instanceof Error ? err.message : String(err));
-    });
+    pc.oniceconnectionstatechange = () => {
+      if (disposed) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        setStudentConnState('connected');
+      } else if (pc.iceConnectionState === 'failed') {
+        setStudentConnState('reconnecting');
+        scheduleReconnect(2500);
+      }
+    };
 
-    const unsubPeerDoc = onSnapshot(peerRef, async (snap) => {
-      if (disposed || !snap.exists()) return;
-      const data = snap.data() as { offer?: RTCSessionDescriptionInit };
-      if (data.offer && !remoteOfferSet && !answerSent) {
-        remoteOfferSet = true;
-        answerSent = true;
-        try {
-          await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
-          for (const c of pendingAdminCands) {
-            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-          }
-          pendingAdminCands.length = 0;
+    // Self-healing watchdog if initial offer/ICE stalls > 14s before media arrives
+    watchdogTimer = window.setTimeout(() => {
+      if (!disposed && !streamReceived) {
+        setStudentConnState('reconnecting');
+        setReconnectTick((k) => k + 1);
+      }
+    }, 14000);
 
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await updateDoc(peerRef, {
-            state: 'connected',
-            answer: { type: answer.type, sdp: answer.sdp },
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          if (!disposed) setErrorMsg(err instanceof Error ? err.message : String(err));
+    // Ensure peerRef is created on Firestore server BEFORE signaling/ICE candidates begin
+    void (async () => {
+      try {
+        await setDoc(peerRef, {
+          id: peerId,
+          userId: user.uid,
+          userName: safeUserName,
+          sessionId,
+          state: 'waiting',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (disposed) {
+          deleteDoc(peerRef).catch(() => {});
+          return;
+        }
+        peerDocWritten = true;
+        while (queuedLocalCands.length > 0) {
+          const nextCand = queuedLocalCands.shift();
+          if (nextCand) flushLocalCandidate(nextCand);
+        }
+
+        unsubPeerDoc = onSnapshot(
+          peerRef,
+          async (snap) => {
+            if (disposed || !snap.exists()) return;
+            const data = snap.data() as { offer?: RTCSessionDescriptionInit };
+            if (data.offer && !remoteOfferSet && !answerSent) {
+              remoteOfferSet = true;
+              answerSent = true;
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+                for (const c of pendingAdminCands) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+                pendingAdminCands.length = 0;
+
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                await updateDoc(peerRef, {
+                  state: 'connected',
+                  answer: { type: answer.type, sdp: answer.sdp },
+                  updatedAt: serverTimestamp(),
+                });
+              } catch (err) {
+                if (!disposed) {
+                  setErrorMsg(err instanceof Error ? err.message : String(err));
+                  scheduleReconnect(3000);
+                }
+              }
+            }
+          },
+          (err) => {
+            if (!disposed) setErrorMsg(err.message);
+          },
+        );
+
+        unsubAdminCands = onSnapshot(
+          collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates'),
+          (cSnap) => {
+            if (disposed) return;
+            cSnap.docs.forEach((cd) => {
+              if (addedAdminCandIds.has(cd.id)) return;
+              addedAdminCandIds.add(cd.id);
+              const cData = cd.data() as RTCIceCandidateInit;
+              if (remoteOfferSet) {
+                pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
+              } else {
+                pendingAdminCands.push(cData);
+              }
+            });
+          },
+          (err) => {
+            if (!disposed) setErrorMsg(err.message);
+          },
+        );
+      } catch (err) {
+        if (!disposed) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+          scheduleReconnect(4000);
         }
       }
-    });
-
-    const unsubAdminCands = onSnapshot(
-      collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates'),
-      (cSnap) => {
-        if (disposed) return;
-        cSnap.docs.forEach((cd) => {
-          if (addedAdminCandIds.has(cd.id)) return;
-          addedAdminCandIds.add(cd.id);
-          const cData = cd.data() as RTCIceCandidateInit;
-          if (remoteOfferSet) {
-            pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
-          } else {
-            pendingAdminCands.push(cData);
-          }
-        });
-      },
-    );
+    })();
 
     return () => {
       disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (watchdogTimer !== null) window.clearTimeout(watchdogTimer);
       unsubPeerDoc();
       unsubAdminCands();
       pc.close();
+      studentRemoteStreamRef.current = null;
       if (studentVideoRef.current) {
         studentVideoRef.current.srcObject = null;
       }
@@ -1124,20 +1288,24 @@ export function LiveClassroomView({
   ]);
 
   const handleTapUnmuteStudent = () => {
+    studentMutedRef.current = false;
     setStudentMuted(false);
     setNeedsAudioTap(false);
     if (studentVideoRef.current) {
       studentVideoRef.current.muted = false;
+      studentVideoRef.current.volume = 1;
       studentVideoRef.current.play().catch(() => {});
     }
   };
 
   const toggleStudentMute = () => {
     const next = !studentMuted;
+    studentMutedRef.current = next;
     setStudentMuted(next);
     setNeedsAudioTap(false);
     if (studentVideoRef.current) {
       studentVideoRef.current.muted = next;
+      studentVideoRef.current.volume = 1;
       if (!next) studentVideoRef.current.play().catch(() => {});
     }
   };
@@ -2039,6 +2207,16 @@ export function LiveClassroomView({
                   >
                     <SwitchCamera className="w-3.5 h-3.5" />
                   </button>
+                  {isAdmin && liveState.status !== 'live' && (
+                    <button
+                      type="button"
+                      disabled={mediaBusy || savingRecording}
+                      onClick={handleStartLive}
+                      className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold"
+                    >
+                      {lang === 'bn' ? 'লাইভ শুরু করুন' : 'Go Live'}
+                    </button>
+                  )}
                   {liveState.status === 'live' && (
                     <button
                       type="button"
@@ -2123,7 +2301,7 @@ export function LiveClassroomView({
                   />
 
                   {!mediaReady && (
-                    <div className="p-6 text-center text-white space-y-4 max-w-md">
+                    <div className="p-6 text-center text-white space-y-4 max-w-md z-10">
                       <Camera className="w-11 h-11 text-blue-400 mx-auto" />
                       <h2 className="text-lg font-bold">
                         {lang === 'bn'
@@ -2132,35 +2310,53 @@ export function LiveClassroomView({
                       </h2>
                       <p className="text-xs text-slate-300">
                         {lang === 'bn'
-                          ? 'কোনো এক্সটার্নাল অ্যাপ বা লগইন ছাড়াই সরাসরি অ্যাপের ভেতর থেকে ক্যামেরা ও মাইক্রোফোন চালু করে লাইভ ক্লাস নিন।'
-                          : 'Open your Camera & Microphone directly inside NEXT STEP to teach live without any external login.'}
+                          ? 'স্টুডেন্টদের সাথে সরাসরি লাইভ ক্লাস শুরু করতে নিচের লাল বাটনে ক্লিক করুন।'
+                          : 'Click Go Live below to turn on your Camera & Mic and start streaming to all students.'}
                       </p>
                       <div className="flex flex-wrap items-center justify-center gap-2.5">
-                        <button
-                          type="button"
-                          disabled={mediaBusy}
-                          onClick={() => startAdminMedia(false)}
-                          className="px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
-                        >
-                          <Camera className="w-4 h-4" />
-                          <span>
-                            {mediaBusy
-                              ? t(lang, 'loading')
-                              : lang === 'bn'
-                                ? 'ক্যামেরা ও মাইক চালু করুন'
-                                : 'Open Camera & Mic'}
-                          </span>
-                        </button>
-                        {liveState.status !== 'live' && (
+                        {liveState.status !== 'live' ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={mediaBusy}
+                              onClick={handleStartLive}
+                              className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                            >
+                              <Radio className="w-4 h-4" />
+                              <span>
+                                {mediaBusy
+                                  ? t(lang, 'loading')
+                                  : lang === 'bn'
+                                    ? 'ক্যামেরা চালু ও লাইভ শুরু করুন'
+                                    : 'Open Camera & Go Live'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={mediaBusy}
+                              onClick={() => startAdminMedia(false)}
+                              className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                            >
+                              <Camera className="w-4 h-4" />
+                              <span>
+                                {lang === 'bn' ? 'শুধু ক্যামেরা টেস্ট' : 'Preview Camera'}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
                             disabled={mediaBusy}
-                            onClick={handleStartLive}
+                            onClick={() => startAdminMedia(false)}
                             className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
                           >
-                            <Radio className="w-4 h-4" />
+                            <Camera className="w-4 h-4" />
                             <span>
-                              {lang === 'bn' ? 'সরাসরি লাইভ শুরু করুন' : 'Start Live Now'}
+                              {mediaBusy
+                                ? t(lang, 'loading')
+                                : lang === 'bn'
+                                  ? 'ক্যামেরা ও মাইক পুনরায় চালু করুন'
+                                  : 'Reconnect Camera & Broadcast'}
                             </span>
                           </button>
                         )}
@@ -2169,13 +2365,32 @@ export function LiveClassroomView({
                   )}
 
                   {mediaReady && !camEnabled && !isScreenSharing && (
-                    <div className="p-6 text-center text-white space-y-2">
+                    <div className="p-6 text-center text-white space-y-2 z-10">
                       <VideoOff className="w-10 h-10 text-slate-400 mx-auto" />
                       <div className="text-sm font-bold">
                         {lang === 'bn'
                           ? 'ক্যামেরা বন্ধ আছে · মাইক্রোফোন চালু'
                           : 'Camera Off · Microphone Active'}
                       </div>
+                    </div>
+                  )}
+
+                  {mediaReady && liveState.status !== 'live' && (
+                    <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-2.5 bg-amber-950/90 border border-amber-400/50 text-white px-4 py-2.5 rounded-xl shadow-lg max-w-[92%]">
+                      <span className="text-[11px] font-semibold text-amber-200">
+                        {lang === 'bn'
+                          ? 'প্রিভিউ মোড: স্টুডেন্টরা এখনো দেখছে না'
+                          : 'Preview Mode: Students cannot see you yet'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={mediaBusy || savingRecording}
+                        onClick={handleStartLive}
+                        className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+                      >
+                        <Radio className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'এখনই লাইভ শুরু করুন' : 'Go Live Now'}</span>
+                      </button>
                     </div>
                   )}
 
@@ -2216,11 +2431,13 @@ export function LiveClassroomView({
                     autoPlay
                     playsInline
                     muted={studentMuted}
-                    className={`w-full h-full object-contain ${!studentHasStream ? 'hidden' : ''}`}
+                    className={`w-full h-full object-contain ${
+                      !studentHasStream ? 'opacity-0 pointer-events-none absolute inset-0' : ''
+                    }`}
                   />
 
                   {!studentHasStream && (
-                    <div className="p-8 text-center text-white space-y-3 max-w-md">
+                    <div className="p-8 text-center text-white space-y-3 max-w-md z-10">
                       <RefreshCw className="w-9 h-9 text-blue-400 mx-auto animate-spin" />
                       <h2 className="text-base font-bold">
                         {lang === 'bn'
@@ -2229,7 +2446,7 @@ export function LiveClassroomView({
                       </h2>
                       <p className="text-xs text-slate-300">
                         {lang === 'bn'
-                          ? 'কয়েক সেকেন্ড অপেক্ষা করুন। ভিডিও না এলে নিচের রিফ্রেশ বাটনে ক্লিক করুন।'
+                          ? 'কয়েক সেকেন্ড অপেক্ষা করুন। ভিডিও বা সাউন্ড না এলে নিচের রিফ্রেশ বাটনে ক্লিক করুন।'
                           : 'Please wait a moment while we connect your live stream.'}
                       </p>
                       <button
@@ -2254,16 +2471,16 @@ export function LiveClassroomView({
                     </div>
                   )}
 
-                  {studentHasStream && needsAudioTap && (
+                  {studentHasStream && (needsAudioTap || studentMuted) && (
                     <button
                       type="button"
                       onClick={handleTapUnmuteStudent}
-                      className="absolute bottom-4 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 z-10"
+                      className="absolute bottom-4 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 z-20"
                     >
                       <Volume2 className="w-4 h-4" />
                       <span>
                         {lang === 'bn'
-                          ? 'শিক্ষকের কথা শুনতে ট্যাপ করুন'
+                          ? 'শিক্ষকের কথা শুনতে এখানে ট্যাপ করুন'
                           : 'Tap to Hear Teacher Audio'}
                       </span>
                     </button>
