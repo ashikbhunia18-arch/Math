@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { getRedirectResult, onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -140,6 +140,7 @@ function MainApp() {
   // Auth Readiness Gate + Persistent Session Hydration + Admin role verification directly via Firebase Auth
   useEffect(() => {
     void ensureAuthPersistence();
+    getRedirectResult(auth).catch(() => {});
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUserProfile(null);
@@ -160,19 +161,30 @@ function MainApp() {
         // Ignore malformed local cache
       }
 
+      const safeName = (
+        cachedDisplayPrefs.displayName ||
+        fbUser.displayName ||
+        fbUser.email?.split('@')[0] ||
+        'Student'
+      )
+        .trim()
+        .slice(0, 120) || 'Student';
+      const safeEmail = (fbUser.email || '').trim().slice(0, 160);
+      const safePhoto = (fbUser.photoURL || '').trim().slice(0, 500);
+      const safeClass = (cachedDisplayPrefs.classLevel || pendingClass || 'Class 10')
+        .trim()
+        .slice(0, 32);
+      const safePhone = cachedDisplayPrefs.phone ? cachedDisplayPrefs.phone.trim().slice(0, 32) : '';
+
       // Immediately hydrate baseline profile from Firebase Auth session so slow/offline Firestore reads never look logged out
       const baselineProfile: UserProfile = {
         uid: fbUser.uid,
-        displayName:
-          cachedDisplayPrefs.displayName ||
-          fbUser.displayName ||
-          fbUser.email?.split('@')[0] ||
-          'Student',
-        email: fbUser.email || '',
-        photoURL: fbUser.photoURL || '',
+        displayName: safeName,
+        email: safeEmail,
+        photoURL: safePhoto,
         role: verifiedRole,
-        classLevel: cachedDisplayPrefs.classLevel || pendingClass,
-        phone: cachedDisplayPrefs.phone,
+        classLevel: safeClass,
+        ...(safePhone ? { phone: safePhone } : {}),
         preferredLanguage:
           cachedDisplayPrefs.preferredLanguage === 'en' ||
           cachedDisplayPrefs.preferredLanguage === 'bn'
@@ -203,7 +215,15 @@ function MainApp() {
         const snap = await getDoc(userRef);
         if (!snap.exists()) {
           await setDoc(userRef, {
-            ...baselineProfile,
+            uid: fbUser.uid,
+            displayName: baselineProfile.displayName,
+            email: baselineProfile.email,
+            photoURL: baselineProfile.photoURL || '',
+            role: baselineProfile.role,
+            classLevel: baselineProfile.classLevel || 'Class 10',
+            ...(safePhone ? { phone: safePhone } : {}),
+            preferredLanguage: baselineProfile.preferredLanguage,
+            emailVerified: baselineProfile.emailVerified,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -836,6 +856,8 @@ function MainApp() {
             <LiveClassroomView
               liveClass={activeLiveClass}
               course={courses.find((c) => c.id === activeLiveClass.courseId)}
+              chapters={chapters.filter((ch) => ch.courseId === activeLiveClass.courseId)}
+              lessons={lessons.filter((l) => l.courseId === activeLiveClass.courseId)}
               user={userProfile}
               isEnrolled={enrolledCourseIds.has(activeLiveClass.courseId)}
               lang={lang}

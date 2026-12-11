@@ -532,6 +532,16 @@ export function CourseDetailView({
           ) : (
             courseChapters.map((ch, idx) => {
               const chLessons = courseLessons.filter((l) => l.chapterId === ch.id);
+              const lessonPaths = new Set(chLessons.map((l) => l.videoStoragePath));
+              const chRecordings = courseRecordings.filter(
+                (r) =>
+                  r.chapterId === ch.id &&
+                  r.status === 'completed' &&
+                  r.storagePath &&
+                  !lessonPaths.has(r.storagePath),
+              );
+              const totalChapterItems = chLessons.length + chRecordings.length;
+
               return (
                 <div key={ch.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                   <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
@@ -544,11 +554,11 @@ export function CourseDetailView({
                       </h3>
                     </div>
                     <span className="text-xs text-slate-500 font-mono-num">
-                      {chLessons.length} {lang === 'bn' ? 'টি লেসন' : 'lessons'}
+                      {totalChapterItems} {lang === 'bn' ? 'টি ক্লাস' : 'videos'}
                     </span>
                   </div>
 
-                  {chLessons.length === 0 ? (
+                  {totalChapterItems === 0 ? (
                     <div className="p-4 text-xs text-slate-500">
                       {lang === 'bn' ? 'এই অধ্যায়ে এখনো ভিডিও আপলোড করা হয়নি।' : 'No video lessons uploaded in this chapter yet.'}
                     </div>
@@ -618,6 +628,52 @@ export function CourseDetailView({
                                     : 'Unlock'}
                               </button>
                             </div>
+                          </div>
+                        );
+                      })}
+
+                      {chRecordings.map((rec) => {
+                        const unlocked = hasCourseAccess || isCourseFree;
+                        return (
+                          <div
+                            key={rec.id}
+                            className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 transition-colors"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                  unlocked
+                                    ? 'bg-blue-50 text-[#1D4ED8]'
+                                    : 'bg-slate-100 text-slate-400'
+                                }`}
+                              >
+                                {unlocked ? <Video className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-sm font-semibold text-[#0A1633] truncate">
+                                  {lang === 'bn' && rec.titleBn ? rec.titleBn : rec.title}
+                                </div>
+                                <div className="text-xs text-slate-500">
+                                  {lang === 'bn' ? 'সেভ করা লাইভ ক্লাস' : 'Saved Live Class'}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => requestRecordingStream(rec)}
+                              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition-colors ${
+                                unlocked
+                                  ? 'bg-[#1D4ED8] hover:bg-[#1E40AF] text-white'
+                                  : 'border border-slate-300 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {unlocked
+                                ? lang === 'bn'
+                                  ? 'চালান'
+                                  : 'Watch'
+                                : lang === 'bn'
+                                  ? 'আনলক করুন'
+                                  : 'Unlock'}
+                            </button>
                           </div>
                         );
                       })}

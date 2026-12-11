@@ -3,6 +3,8 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -43,9 +45,11 @@ import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
   type AttendanceRecord,
+  type Chapter,
   type Course,
   type Doubt,
   type Language,
+  type Lesson,
   type LiveChatMessage,
   type LiveClass,
   type UserProfile,
@@ -56,6 +60,8 @@ import { uploadMediaWithProgress } from '../utils/mediaUpload';
 interface LiveClassroomViewProps {
   liveClass: LiveClass;
   course: Course | undefined;
+  chapters?: Chapter[];
+  lessons?: Lesson[];
   user: UserProfile;
   isEnrolled: boolean;
   lang: Language;
@@ -83,6 +89,8 @@ interface AdminPeerEntry {
 export function LiveClassroomView({
   liveClass,
   course,
+  chapters = [],
+  lessons = [],
   user,
   isEnrolled,
   lang,
@@ -131,13 +139,28 @@ export function LiveClassroomView({
   const [mediaBusy, setMediaBusy] = useState(false);
   const [micEnabled, setMicEnabled] = useState(true);
   const [camEnabled, setCamEnabled] = useState(true);
+  const camEnabledRef = useRef(true);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const facingModeRef = useRef<'user' | 'environment'>('user');
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const isScreenSharingRef = useRef(false);
   const [micLevel, setMicLevel] = useState(0);
   const [connectedStudentsCount, setConnectedStudentsCount] = useState(0);
   const [mediaError, setMediaError] = useState('');
   const [isInsideIframe, setIsInsideIframe] = useState(false);
+
+  // Automatic Live Class Recording -> Course Chapter Video Saving
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recTimerRef = useRef<number | null>(null);
+  const recAudioCtxRef = useRef<AudioContext | null>(null);
+  const recCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const recMimeTypeRef = useRef<string>('video/webm');
+  const liveStartedAtMsRef = useRef<number>(0);
+  const [isRecordingActive, setIsRecordingActive] = useState(false);
+  const [savingRecording, setSavingRecording] = useState(false);
+  const [saveProgress, setSaveProgress] = useState(0);
+  const [saveNotice, setSaveNotice] = useState('');
 
   // Student Receiver WebRTC state (strictly watch & listen only — zero camera/mic)
   const studentVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -382,6 +405,19 @@ export function LiveClassroomView({
     }
   }, []);
 
+  const cleanupRecorderResources = useCallback(() => {
+    if (recTimerRef.current) {
+      window.clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    if (recAudioCtxRef.current) {
+      recAudioCtxRef.current.close().catch(() => {});
+      recAudioCtxRef.current = null;
+    }
+    recCanvasRef.current = null;
+    setIsRecordingActive(false);
+  }, []);
+
   const stopAllAdminMedia = useCallback(() => {
     if (micMeterRafRef.current) {
       cancelAnimationFrame(micMeterRafRef.current);
@@ -404,6 +440,7 @@ export function LiveClassroomView({
     }
     isScreenSharingRef.current = false;
     setIsScreenSharing(false);
+    camEnabledRef.current = true;
     setMediaReady(false);
     setMicLevel(0);
   }, []);
@@ -420,10 +457,18 @@ export function LiveClassroomView({
 
   useEffect(() => {
     return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      cleanupRecorderResources();
       closeAllAdminPeers();
       stopAllAdminMedia();
     };
-  }, [closeAllAdminPeers, stopAllAdminMedia]);
+  }, [cleanupRecorderResources, closeAllAdminPeers, stopAllAdminMedia]);
 
   // Attach localStream to admin <video> element whenever view/fullscreen switches
   useEffect(() => {
@@ -527,7 +572,9 @@ export function LiveClassroomView({
 
       const hasVideo = stream.getVideoTracks().length > 0;
       const hasAudio = stream.getAudioTracks().length > 0;
-      setCamEnabled(hasVideo && stream.getVideoTracks()[0].enabled);
+      const initialCamOn = hasVideo && stream.getVideoTracks()[0].enabled;
+      camEnabledRef.current = initialCamOn;
+      setCamEnabled(initialCamOn);
       setMicEnabled(hasAudio && stream.getAudioTracks()[0].enabled);
       setMediaReady(true);
 
@@ -584,7 +631,6 @@ export function LiveClassroomView({
     }
     const videoTracks = localStreamRef.current.getVideoTracks();
     if (videoTracks.length === 0) {
-      // Try upgrading from audio-only to camera+audio
       const newStream = await startAdminMedia(false);
       if (newStream && liveState.status === 'live') {
         const nextSessionId = `sess_${Date.now().toString(36)}`;
@@ -596,6 +642,7 @@ export function LiveClassroomView({
       return;
     }
     const next = !camEnabled;
+    camEnabledRef.current = next;
     videoTracks.forEach((tr) => {
       tr.enabled = next;
     });
@@ -604,34 +651,91 @@ export function LiveClassroomView({
 
   const handleFlipCamera = async () => {
     if (!isAdmin || mediaBusy) return;
-    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+    const nextFacing: 'user' | 'environment' =
+      facingModeRef.current === 'user' ? 'environment' : 'user';
+    facingModeRef.current = nextFacing;
     setFacingMode(nextFacing);
-    if (!localStreamRef.current) return;
+
+    if (!localStreamRef.current) {
+      await startAdminMedia(false);
+      return;
+    }
 
     setMediaBusy(true);
     setMediaError('');
     try {
-      const camStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: nextFacing },
-        audio: false,
-      });
-      const newVideoTrack = camStream.getVideoTracks()[0];
-      if (!newVideoTrack) return;
-
       const oldVideoTracks = localStreamRef.current.getVideoTracks();
+      const oldDeviceId = oldVideoTracks[0]?.getSettings?.().deviceId;
+
+      // CRITICAL for Android/iOS: Stop active camera track BEFORE requesting the other camera sensor
       oldVideoTracks.forEach((oldTrack) => {
         localStreamRef.current?.removeTrack(oldTrack);
         oldTrack.stop();
       });
-      localStreamRef.current.addTrack(newVideoTrack);
-      newVideoTrack.enabled = camEnabled;
 
-      if (!isScreenSharing && adminVideoRef.current) {
+      // Allow mobile camera HAL to release cleanly
+      await new Promise((resolve) => setTimeout(resolve, 160));
+
+      let devices: MediaDeviceInfo[] = [];
+      try {
+        const allDevices = await navigator.mediaDevices.enumerateDevices();
+        devices = allDevices.filter((d) => d.kind === 'videoinput');
+      } catch {
+        devices = [];
+      }
+
+      const candidateConstraints: MediaStreamConstraints[] = [];
+
+      if (devices.length >= 2) {
+        const desiredRegex =
+          nextFacing === 'environment'
+            ? /back|rear|environment|world|camera\s*0/i
+            : /front|user|selfie|face|camera\s*1/i;
+        const otherDevices = devices.filter((d) => d.deviceId && d.deviceId !== oldDeviceId);
+        const labelMatched = otherDevices.find((d) => desiredRegex.test(d.label || ''));
+        const nextIndexed =
+          otherDevices[0] ||
+          devices[(Math.max(0, devices.findIndex((d) => d.deviceId === oldDeviceId)) + 1) % devices.length];
+        const targetDevice = labelMatched || nextIndexed;
+        if (targetDevice?.deviceId) {
+          candidateConstraints.push({
+            video: { deviceId: { exact: targetDevice.deviceId } },
+            audio: false,
+          });
+        }
+      }
+
+      candidateConstraints.push(
+        { video: { facingMode: { exact: nextFacing } }, audio: false },
+        { video: { facingMode: nextFacing }, audio: false },
+        { video: true, audio: false },
+      );
+
+      let camStream: MediaStream | null = null;
+      let lastErr: unknown = null;
+      for (const constraints of candidateConstraints) {
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia(constraints);
+          if (camStream.getVideoTracks().length > 0) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      const newVideoTrack = camStream?.getVideoTracks()[0];
+      if (!newVideoTrack) {
+        throw lastErr || new Error('Could not switch camera.');
+      }
+
+      newVideoTrack.enabled = camEnabledRef.current;
+      localStreamRef.current.addTrack(newVideoTrack);
+
+      if (!isScreenSharingRef.current && adminVideoRef.current) {
         adminVideoRef.current.srcObject = localStreamRef.current;
         adminVideoRef.current.play().catch(() => {});
       }
 
-      if (!isScreenSharing) {
+      if (!isScreenSharingRef.current) {
         adminPeersRef.current.forEach((entry) => {
           entry.videoSender?.replaceTrack(newVideoTrack).catch(() => {});
         });
@@ -1038,10 +1142,212 @@ export function LiveClassroomView({
     }
   };
 
+  const startLiveRecorder = useCallback(
+    (stream: MediaStream) => {
+      if (typeof MediaRecorder === 'undefined') return;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') return;
+
+      cleanupRecorderResources();
+      recordedChunksRef.current = [];
+      liveStartedAtMsRef.current = Date.now();
+
+      const mimeCandidates = [
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp9,opus',
+        'video/webm',
+        'video/mp4',
+      ];
+      const chosenMime =
+        mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      recMimeTypeRef.current = chosenMime || 'video/webm';
+
+      let recordStream: MediaStream | null = null;
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 960;
+        canvas.height = 540;
+        recCanvasRef.current = canvas;
+        const ctx = canvas.getContext('2d');
+
+        if (ctx && typeof canvas.captureStream === 'function') {
+          const drawFrame = () => {
+            ctx.fillStyle = '#0A1633';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const vid = adminVideoRef.current;
+            const showVideo =
+              vid &&
+              vid.readyState >= 2 &&
+              vid.videoWidth > 0 &&
+              (camEnabledRef.current || isScreenSharingRef.current);
+
+            if (showVideo && vid) {
+              const vw = vid.videoWidth;
+              const vh = vid.videoHeight;
+              const scale = Math.min(canvas.width / vw, canvas.height / vh);
+              const dw = vw * scale;
+              const dh = vh * scale;
+              const dx = (canvas.width - dw) / 2;
+              const dy = (canvas.height - dh) / 2;
+              ctx.drawImage(vid, dx, dy, dw, dh);
+            } else {
+              ctx.fillStyle = '#FFFFFF';
+              ctx.font = 'bold 28px sans-serif';
+              ctx.textAlign = 'center';
+              ctx.fillText('NEXT STEP LIVE CLASS', canvas.width / 2, canvas.height / 2 - 12);
+              ctx.fillStyle = '#93C5FD';
+              ctx.font = '18px sans-serif';
+              ctx.fillText(liveState.title.slice(0, 48), canvas.width / 2, canvas.height / 2 + 24);
+            }
+
+            ctx.fillStyle = 'rgba(10, 22, 51, 0.7)';
+            ctx.fillRect(canvas.width - 148, 16, 132, 30);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = 'bold 13px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText('NEXT STEP', canvas.width - 82, 36);
+          };
+
+          drawFrame();
+          recTimerRef.current = window.setInterval(drawFrame, 50);
+
+          const canvasStream = canvas.captureStream(20);
+          const combined = new MediaStream();
+          canvasStream.getVideoTracks().forEach((vt) => combined.addTrack(vt));
+
+          const audioTrack = stream.getAudioTracks()[0];
+          if (audioTrack) {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                .webkitAudioContext;
+            if (AudioCtx) {
+              const aCtx = new AudioCtx();
+              recAudioCtxRef.current = aCtx;
+              const src = aCtx.createMediaStreamSource(new MediaStream([audioTrack]));
+              const dest = aCtx.createMediaStreamDestination();
+              src.connect(dest);
+              dest.stream.getAudioTracks().forEach((at) => combined.addTrack(at));
+            } else {
+              combined.addTrack(audioTrack);
+            }
+          }
+          recordStream = combined;
+        }
+      } catch {
+        cleanupRecorderResources();
+        recordStream = null;
+      }
+
+      const finalStream = recordStream || stream;
+      try {
+        const recorder = chosenMime
+          ? new MediaRecorder(finalStream, { mimeType: chosenMime, videoBitsPerSecond: 900000 })
+          : new MediaRecorder(finalStream);
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            recordedChunksRef.current.push(ev.data);
+          }
+        };
+        recorder.start(2000);
+        mediaRecorderRef.current = recorder;
+        setIsRecordingActive(true);
+      } catch {
+        cleanupRecorderResources();
+      }
+    },
+    [cleanupRecorderResources, liveState.title],
+  );
+
+  const stopRecorderAndBuildBlob = useCallback(async (): Promise<Blob | null> => {
+    const rec = mediaRecorderRef.current;
+    if (!rec || rec.state === 'inactive') {
+      cleanupRecorderResources();
+      if (recordedChunksRef.current.length === 0) return null;
+      const mime = recMimeTypeRef.current || 'video/webm';
+      const blob = new Blob(recordedChunksRef.current, { type: mime });
+      recordedChunksRef.current = [];
+      return blob.size > 1024 ? blob : null;
+    }
+
+    const blob = await new Promise<Blob | null>((resolve) => {
+      const finalize = () => {
+        const mime = rec.mimeType || recMimeTypeRef.current || 'video/webm';
+        const out = new Blob(recordedChunksRef.current, { type: mime });
+        recordedChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        cleanupRecorderResources();
+        resolve(out.size > 1024 ? out : null);
+      };
+      rec.onstop = finalize;
+      try {
+        rec.stop();
+      } catch {
+        finalize();
+      }
+    });
+    return blob;
+  }, [cleanupRecorderResources]);
+
+  const stripPartSuffix = (text: string): string =>
+    text
+      .trim()
+      .replace(/[\s\-_:(]*(?:part|পর্ব|class|lec|lecture)[\s\-_.:]*\d+\s*\)?$/i, '')
+      .trim();
+
+  const resolveAndEnsureSaveChapterId = async (): Promise<string> => {
+    const candidateId = (liveState.chapterId || liveClass.chapterId || '').trim();
+    const courseChapters = chapters.filter((ch) => ch.courseId === liveClass.courseId);
+
+    // 1. If a specific non-generic chapter already exists in course chapters, keep it
+    if (candidateId && candidateId !== 'ch_general') {
+      const existingById = courseChapters.find((ch) => ch.id === candidateId);
+      if (existingById) return existingById.id;
+
+      // Also verify directly in Firestore in case local list hasn't synced yet
+      const chSnap = await getDoc(doc(db, 'chapters', candidateId)).catch(() => null);
+      if (chSnap?.exists()) return candidateId;
+    }
+
+    // 2. Match existing chapter by base title (e.g. "Algebra Part 1" & "Algebra Part 2" -> "Algebra")
+    const baseTitle = stripPartSuffix(liveState.title || liveClass.title).toLowerCase();
+    if (baseTitle.length >= 2) {
+      const matched = courseChapters.find((ch) => {
+        const t1 = stripPartSuffix(ch.title).toLowerCase();
+        const t2 = stripPartSuffix(ch.titleBn || '').toLowerCase();
+        return t1 === baseTitle || (t2.length >= 2 && t2 === baseTitle);
+      });
+      if (matched) return matched.id;
+    }
+
+    // 3. Fallback to first existing chapter in the course or create a clean chapter doc
+    if (courseChapters.length > 0) {
+      return courseChapters[0].id;
+    }
+
+    const createdChId =
+      candidateId && candidateId !== 'ch_general'
+        ? candidateId
+        : `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const chLabel = (stripPartSuffix(liveState.title || liveClass.title) || 'Chapter 1').slice(0, 160);
+    await setDoc(doc(db, 'chapters', createdChId), {
+      id: createdChId,
+      courseId: liveClass.courseId,
+      title: chLabel,
+      titleBn: chLabel,
+      orderIndex: 1,
+      isPublished: course?.isPublished ?? true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return createdChId;
+  };
+
   const handleStartLive = async () => {
     if (!isAdmin) return;
     setErrorMsg('');
     setMediaError('');
+    setSaveNotice('');
 
     let activeStream = localStreamRef.current;
     if (!activeStream) {
@@ -1056,9 +1362,12 @@ export function LiveClassroomView({
       await updateDoc(doc(db, 'live_classes', liveClass.id), {
         status: 'live',
         sessionId: nextSessionId,
+        recordingStatus: 'recording',
         startedAt: new Date().toISOString(),
         updatedAt: serverTimestamp(),
       });
+
+      startLiveRecorder(activeStream);
 
       const notifId = `notif_live_${liveClass.id}`;
       await setDoc(doc(db, 'notifications', notifId), {
@@ -1080,17 +1389,156 @@ export function LiveClassroomView({
 
   const handleEndLive = async () => {
     if (!isAdmin) return;
+    if (isFullScreen) {
+      void exitFullScreen();
+    }
     setErrorMsg('');
+    setSaveNotice('');
+    setSavingRecording(true);
+    setSaveProgress(5);
+
     try {
+      const recordedBlob = await stopRecorderAndBuildBlob();
+      const durationSeconds = liveStartedAtMsRef.current
+        ? Math.max(1, Math.round((Date.now() - liveStartedAtMsRef.current) / 1000))
+        : 0;
+
       await updateDoc(doc(db, 'live_classes', liveClass.id), {
         status: 'ended',
         endedAt: new Date().toISOString(),
+        recordingStatus: recordedBlob ? 'processing' : 'idle',
         updatedAt: serverTimestamp(),
       });
+
       closeAllAdminPeers();
       stopAllAdminMedia();
+
+      if (recordedBlob) {
+        const targetChapterId = await resolveAndEnsureSaveChapterId();
+
+        // Check existing lessons in this exact chapter so repeated titles/parts group cleanly
+        let chapterLessons = lessons.filter(
+          (l) => l.courseId === liveClass.courseId && l.chapterId === targetChapterId,
+        );
+        if (chapterLessons.length === 0) {
+          const snap = await getDocs(
+            query(
+              collection(db, 'lessons'),
+              where('courseId', '==', liveClass.courseId),
+              limit(200),
+            ),
+          ).catch(() => null);
+          if (snap) {
+            chapterLessons = snap.docs
+              .map((d) => d.data() as Lesson)
+              .filter((l) => l.chapterId === targetChapterId);
+          }
+        }
+
+        const rawTitle = (liveState.title || liveClass.title || 'Live Class').trim();
+        const rawTitleBn = (liveState.titleBn || liveClass.titleBn || rawTitle).trim();
+        const hasExplicitPart = /(?:part|পর্ব|class|lec|lecture)[\s\-_.:]*\d+/i.test(rawTitle);
+        const sameTitleCount = chapterLessons.filter(
+          (l) => l.title.trim().toLowerCase() === rawTitle.toLowerCase(),
+        ).length;
+
+        const finalTitle = (
+          !hasExplicitPart && sameTitleCount > 0
+            ? `${rawTitle} (Part ${sameTitleCount + 1})`
+            : rawTitle
+        ).slice(0, 180);
+
+        const finalTitleBn = (
+          !hasExplicitPart && sameTitleCount > 0
+            ? `${rawTitleBn} (Part ${sameTitleCount + 1})`
+            : rawTitleBn
+        ).slice(0, 200);
+
+        const ext = (recordedBlob.type || '').includes('mp4') ? 'mp4' : 'webm';
+        const safeFileName = `${finalTitle.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'live_class'}_${Date.now()}.${ext}`;
+
+        const up = await uploadMediaWithProgress(
+          recordedBlob,
+          'recording',
+          liveClass.courseId,
+          targetChapterId,
+          Boolean(course?.isFree),
+          (pct) => setSaveProgress(pct),
+          safeFileName,
+        );
+
+        const recId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await setDoc(doc(db, 'recordings', recId), {
+          id: recId,
+          liveClassId: liveClass.id,
+          courseId: liveClass.courseId,
+          chapterId: targetChapterId,
+          title: finalTitle,
+          titleBn: finalTitleBn,
+          status: 'completed',
+          isPublished: true,
+          storagePath: up.storagePath,
+          durationSeconds,
+          fileSizeBytes: up.sizeBytes,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        const lessonId = `les_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const nextOrder = chapterLessons.length + 1;
+        await setDoc(doc(db, 'lessons', lessonId), {
+          id: lessonId,
+          courseId: liveClass.courseId,
+          chapterId: targetChapterId,
+          title: finalTitle,
+          titleBn: finalTitleBn,
+          orderIndex: nextOrder,
+          durationSeconds,
+          isFreePreview: Boolean(course?.isFree),
+          isPublished: course?.isPublished ?? true,
+          videoStoragePath: up.storagePath,
+          videoMimeType: up.mimeType,
+          videoFileName: up.fileName,
+          videoSizeBytes: up.sizeBytes,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        await updateDoc(doc(db, 'live_classes', liveClass.id), {
+          recordingStatus: 'completed',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+
+        const notifId = `notif_rec_${Date.now()}`;
+        await setDoc(doc(db, 'notifications', notifId), {
+          id: notifId,
+          userId: 'all',
+          type: 'recording_published',
+          title: `Saved Class: ${finalTitle}`,
+          titleBn: `লাইভ ক্লাস সেভ হয়েছে: ${finalTitleBn}`,
+          message: 'Watch the recorded class inside the course chapter.',
+          messageBn: 'কোর্সের অধ্যায়ে গিয়ে সেভ করা ক্লাসটি এখনই দেখতে পারবেন।',
+          isRead: false,
+          linkView: 'my_courses',
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+
+        setSaveNotice(
+          lang === 'bn'
+            ? `"${finalTitleBn}" সফলভাবে কোর্সের অধ্যায়ে সেভ করা হয়েছে!`
+            : `"${finalTitle}" has been saved directly into the course chapter!`,
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      await updateDoc(doc(db, 'live_classes', liveClass.id), {
+        recordingStatus: 'failed',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    } finally {
+      setSavingRecording(false);
     }
   };
 
@@ -1430,7 +1878,7 @@ export function LiveClassroomView({
             {liveState.status === 'live' && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-50 text-red-600 font-bold">
                 <Radio className="w-3.5 h-3.5" />
-                LIVE
+                {isAdmin && isRecordingActive ? 'LIVE · REC' : 'LIVE'}
               </span>
             )}
 
@@ -1451,7 +1899,7 @@ export function LiveClassroomView({
             {isAdmin && liveState.status !== 'live' && (
               <button
                 type="button"
-                disabled={mediaBusy}
+                disabled={mediaBusy || savingRecording}
                 onClick={handleStartLive}
                 className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
               >
@@ -1468,13 +1916,44 @@ export function LiveClassroomView({
             {isAdmin && liveState.status === 'live' && (
               <button
                 type="button"
+                disabled={savingRecording}
                 onClick={handleEndLive}
-                className="px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white font-semibold"
+                className="px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white font-semibold disabled:opacity-60"
               >
-                {t(lang, 'endLive')}
+                {savingRecording
+                  ? lang === 'bn'
+                    ? `সেভ হচ্ছে... ${saveProgress}%`
+                    : `Saving... ${saveProgress}%`
+                  : t(lang, 'endLive')}
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {savingRecording && (
+        <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-[#0A1633] space-y-2">
+          <div className="flex items-center justify-between font-bold">
+            <span>
+              {lang === 'bn'
+                ? 'লাইভ ক্লাস কোর্সের অধ্যায়ে সেভ করা হচ্ছে...'
+                : 'Saving recorded live class to course chapter...'}
+            </span>
+            <span className="font-mono-num">{saveProgress}%</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-blue-100 overflow-hidden">
+            <div
+              className="h-full bg-[#1D4ED8] transition-all duration-200"
+              style={{ width: `${saveProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {saveNotice && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2 font-semibold">
+          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+          <span>{saveNotice}</span>
         </div>
       )}
 
@@ -1551,6 +2030,25 @@ export function LiveClassroomView({
                   >
                     {camEnabled ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
                   </button>
+                  <button
+                    type="button"
+                    disabled={mediaBusy}
+                    onClick={handleFlipCamera}
+                    className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25"
+                    aria-label="Flip camera"
+                  >
+                    <SwitchCamera className="w-3.5 h-3.5" />
+                  </button>
+                  {liveState.status === 'live' && (
+                    <button
+                      type="button"
+                      disabled={savingRecording}
+                      onClick={handleEndLive}
+                      className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold"
+                    >
+                      {t(lang, 'endLive')}
+                    </button>
+                  )}
                 </>
               )}
 
@@ -1618,7 +2116,9 @@ export function LiveClassroomView({
                     muted
                     playsInline
                     className={`w-full h-full object-contain ${
-                      !mediaReady || (!camEnabled && !isScreenSharing) ? 'hidden' : ''
+                      !mediaReady || (!camEnabled && !isScreenSharing)
+                        ? 'opacity-0 pointer-events-none absolute inset-0'
+                        : ''
                     }`}
                   />
 

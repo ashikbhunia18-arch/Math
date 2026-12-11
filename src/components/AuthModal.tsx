@@ -6,6 +6,7 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   updateProfile,
 } from 'firebase/auth';
 import { CheckCircle2, Eye, EyeOff, KeyRound, Mail, X } from 'lucide-react';
@@ -52,21 +53,46 @@ export function AuthModal({
 
   const mapAuthError = (err: unknown): string => {
     const msg = err instanceof Error ? err.message : String(err);
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (msg.includes('auth/unauthorized-domain')) {
+      return lang === 'bn'
+        ? `এই ডোমেইন (${host}) থেকে Google লগইনের অনুমতি দেওয়া নেই। Firebase Console -> Authentication -> Settings -> Authorized domains-এ "${host}" যোগ করুন অথবা ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করুন।`
+        : `Domain "${host}" is not authorized for Google Sign-In. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized domains, or sign in with Email & Password.`;
+    }
+    if (msg.includes('auth/popup-blocked')) {
+      return lang === 'bn'
+        ? 'ব্রাউজার থেকে পপআপ ব্লক করা হয়েছে। পপআপ অনুমতি (Allow) দিন অথবা ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করুন।'
+        : 'Sign-in popup was blocked by the browser. Please allow popups or sign in with Email & Password.';
+    }
     if (msg.includes('auth/operation-not-allowed')) {
       return lang === 'bn'
         ? 'Firebase Console -> Authentication -> Sign-in method থেকে Email/Password চালু করুন অথবা Google দিয়ে লগইন করুন।'
         : 'Enable Email/Password provider in Firebase Console -> Authentication -> Sign-in method, or use Google Login.';
     }
-    if (msg.includes('auth/invalid-credential') || msg.includes('auth/wrong-password')) {
+    if (
+      msg.includes('auth/invalid-credential') ||
+      msg.includes('auth/wrong-password') ||
+      msg.includes('auth/user-not-found')
+    ) {
       return lang === 'bn' ? 'ইমেইল বা পাসওয়ার্ড সঠিক নয়।' : 'Invalid email or password.';
     }
     if (msg.includes('auth/email-already-in-use')) {
-      return lang === 'bn' ? 'এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে।' : 'An account already exists with this email.';
+      return lang === 'bn' ? 'এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে। লগইন করুন।' : 'An account already exists with this email. Please sign in.';
     }
     if (msg.includes('auth/weak-password')) {
       return lang === 'bn' ? 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' : 'Password must be at least 6 characters.';
     }
-    if (msg.includes('auth/popup-closed-by-user')) {
+    if (msg.includes('auth/too-many-requests')) {
+      return lang === 'bn'
+        ? 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।'
+        : 'Too many attempts. Please wait a few minutes and try again.';
+    }
+    if (msg.includes('auth/network-request-failed')) {
+      return lang === 'bn'
+        ? 'ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+        : 'Network error. Please check your internet connection and try again.';
+    }
+    if (msg.includes('auth/popup-closed-by-user') || msg.includes('auth/cancelled-popup-request')) {
       return lang === 'bn' ? 'Google লগইন পপআপ বন্ধ করা হয়েছে।' : 'Google sign-in popup was closed.';
     }
     return msg;
@@ -80,7 +106,28 @@ export function AuthModal({
       await signInWithPopup(auth, googleProvider);
       onClose();
     } catch (err) {
-      setErrorMsg(mapAuthError(err));
+      const code = err instanceof Error ? err.message : String(err);
+      const isTopWindow = (() => {
+        try {
+          return window.self === window.top;
+        } catch {
+          return false;
+        }
+      })();
+      if (
+        isTopWindow &&
+        (code.includes('auth/popup-blocked') ||
+          code.includes('auth/operation-not-supported-in-this-environment'))
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          setErrorMsg(mapAuthError(redirectErr));
+        }
+      } else {
+        setErrorMsg(mapAuthError(err));
+      }
     } finally {
       setLoading(false);
     }

@@ -149,6 +149,7 @@ export function AdminPanel({
   const [vLibraryCourseFilter, setVLibraryCourseFilter] = useState<string>('all');
   const [vCourseId, setVCourseId] = useState('');
   const [vChapterId, setVChapterId] = useState('');
+  const [vCustomChapter, setVCustomChapter] = useState('');
   const [vTitle, setVTitle] = useState('');
   const [vTitleBn, setVTitleBn] = useState('');
   const [vFreePreview, setVFreePreview] = useState(false);
@@ -167,6 +168,7 @@ export function AdminPanel({
   // Live Class scheduling state
   const [lcCourseId, setLcCourseId] = useState('');
   const [lcChapterId, setLcChapterId] = useState('');
+  const [lcChapterName, setLcChapterName] = useState('');
   const [lcTitle, setLcTitle] = useState('');
   const [lcTitleBn, setLcTitleBn] = useState('');
   const [lcTeacher, setLcTeacher] = useState('NEXT STEP Live Faculty');
@@ -194,6 +196,7 @@ export function AdminPanel({
   // Materials upload
   const [mCourseId, setMCourseId] = useState('');
   const [mChapterId, setMChapterId] = useState('');
+  const [mCustomChapter, setMCustomChapter] = useState('');
   const [mTitle, setMTitle] = useState('');
   const [mTitleBn, setMTitleBn] = useState('');
   const [mType, setMType] = useState<MaterialType>('pdf_note');
@@ -243,31 +246,34 @@ export function AdminPanel({
     }
   }, [vClassFilter, courses, vCourseId]);
 
-  // Auto-select first chapter whenever course or chapter list changes
+  // Auto-select first chapter whenever course or chapter list changes (preserve explicit '__custom__' mode)
   useEffect(() => {
+    if (vChapterId === '__custom__') return;
     const list = chapters.filter((ch) => ch.courseId === vCourseId);
     if (list.length > 0 && !list.some((ch) => ch.id === vChapterId)) {
       setVChapterId(list[0].id);
-    } else if (list.length === 0 && vChapterId) {
-      setVChapterId('');
+    } else if (list.length === 0 && vChapterId !== '__custom__') {
+      setVChapterId('__custom__');
     }
   }, [vCourseId, chapters, vChapterId]);
 
   useEffect(() => {
+    if (lcChapterId === '__custom__') return;
     const list = chapters.filter((ch) => ch.courseId === lcCourseId);
     if (list.length > 0 && !list.some((ch) => ch.id === lcChapterId)) {
       setLcChapterId(list[0].id);
-    } else if (list.length === 0 && lcChapterId) {
-      setLcChapterId('');
+    } else if (list.length === 0 && lcChapterId !== '__custom__') {
+      setLcChapterId('__custom__');
     }
   }, [lcCourseId, chapters, lcChapterId]);
 
   useEffect(() => {
+    if (mChapterId === '__custom__') return;
     const list = chapters.filter((ch) => ch.courseId === mCourseId);
     if (list.length > 0 && !list.some((ch) => ch.id === mChapterId)) {
       setMChapterId(list[0].id);
-    } else if (list.length === 0 && mChapterId) {
-      setMChapterId('');
+    } else if (list.length === 0 && mChapterId !== '__custom__') {
+      setMChapterId('__custom__');
     }
   }, [mCourseId, chapters, mChapterId]);
 
@@ -534,8 +540,14 @@ export function AdminPanel({
 
     let resolvedChapterId = vChapterId;
     try {
-      resolvedChapterId = await ensureChapterExists(vCourseId, vChapterId);
+      resolvedChapterId = await resolveLiveChapterId(
+        vCourseId,
+        vChapterId === '__custom__' ? '' : vChapterId,
+        vChapterId === '__custom__' ? vCustomChapter : '',
+        vTitle,
+      );
       setVChapterId(resolvedChapterId);
+      setVCustomChapter('');
     } catch (err) {
       setUploadingVideos(false);
       setErrMsg(err instanceof Error ? err.message : String(err));
@@ -773,13 +785,78 @@ export function AdminPanel({
     }
   };
 
+  const stripPartSuffix = (text: string): string =>
+    text
+      .trim()
+      .replace(/[\s\-_:(]*(?:part|পর্ব|class|lec|lecture)[\s\-_.:]*\d+\s*\)?$/i, '')
+      .trim();
+
+  const resolveLiveChapterId = async (
+    targetCourseId: string,
+    selectedChapterId: string,
+    typedChapterName: string,
+    liveTitleText: string,
+  ): Promise<string> => {
+    if (selectedChapterId) return selectedChapterId;
+
+    const courseChs = chapters.filter((ch) => ch.courseId === targetCourseId);
+    const typedClean = typedChapterName.trim();
+    if (typedClean) {
+      const typedLower = typedClean.toLowerCase();
+      const typedBase = stripPartSuffix(typedClean).toLowerCase();
+      const matched = courseChs.find((ch) => {
+        const t1 = ch.title.trim().toLowerCase();
+        const t2 = (ch.titleBn || '').trim().toLowerCase();
+        return (
+          t1 === typedLower ||
+          t2 === typedLower ||
+          (typedBase.length >= 2 && (stripPartSuffix(t1) === typedBase || stripPartSuffix(t2) === typedBase))
+        );
+      });
+      if (matched) return matched.id;
+
+      const chId = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const coursePublished = courses.find((c) => c.id === targetCourseId)?.isPublished ?? true;
+      const cleanName = (stripPartSuffix(typedClean) || typedClean).slice(0, 160);
+      await setDoc(doc(db, 'chapters', chId), {
+        id: chId,
+        courseId: targetCourseId,
+        title: cleanName,
+        titleBn: cleanName,
+        orderIndex: courseChs.length + 1,
+        isPublished: coursePublished,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return chId;
+    }
+
+    const titleBase = stripPartSuffix(liveTitleText).toLowerCase();
+    if (titleBase.length >= 2) {
+      const matchedByTitle = courseChs.find((ch) => {
+        const t1 = stripPartSuffix(ch.title).toLowerCase();
+        const t2 = stripPartSuffix(ch.titleBn || '').toLowerCase();
+        return t1 === titleBase || (t2.length >= 2 && t2 === titleBase);
+      });
+      if (matchedByTitle) return matchedByTitle.id;
+    }
+
+    return ensureChapterExists(targetCourseId, '');
+  };
+
   const handleCreateLiveClass = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!lcCourseId || !lcTitle.trim() || !lcDateTime) {
       setErrMsg('Please fill in course, live class title, and date/time.');
       return;
     }
-    const resolvedCh = await ensureChapterExists(lcCourseId, lcChapterId);
+    const resolvedCh = await resolveLiveChapterId(
+      lcCourseId,
+      lcChapterId === '__custom__' ? '' : lcChapterId,
+      lcChapterName,
+      lcTitle,
+    );
+    setLcChapterId(resolvedCh);
     const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const cleanedCustom = lcRoomName.trim().replace(/[^a-zA-Z0-9_-]/g, '');
     const roomName = (cleanedCustom || `NextStep_Room_${id}`).slice(0, 120);
@@ -808,6 +885,7 @@ export function AdminPanel({
     );
     setLcTitle('');
     setLcTitleBn('');
+    setLcChapterName('');
     setLcRoomName('');
     setStatusMsg('Live class scheduled and students notified.');
   };
@@ -939,8 +1017,14 @@ export function AdminPanel({
     setUploadingMaterial(true);
     setMUploadProgress(0);
     try {
-      const resolvedCh = await ensureChapterExists(mCourseId, mChapterId);
+      const resolvedCh = await resolveLiveChapterId(
+        mCourseId,
+        mChapterId === '__custom__' ? '' : mChapterId,
+        mChapterId === '__custom__' ? mCustomChapter : '',
+        mTitle,
+      );
       setMChapterId(resolvedCh);
+      setMCustomChapter('');
 
       let fileUrl = '';
       let fileName = '';
@@ -1359,29 +1443,52 @@ export function AdminPanel({
                 </div>
                 <div>
                   <label className="block font-semibold mb-1">Chapter</label>
-                  <select value={vChapterId} onChange={(e) => setVChapterId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
-                    {vChapters.length === 0 ? (
-                      <option value="">Chapter 1 (Auto-create on upload)</option>
-                    ) : (
-                      vChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)
-                    )}
+                  <select
+                    value={vChapterId}
+                    onChange={(e) => setVChapterId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                  >
+                    {vChapters.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        {ch.title}
+                      </option>
+                    ))}
+                    <option value="__custom__">
+                      {lang === 'bn'
+                        ? '+ কাস্টম অধ্যায় (নিজে লিখুন)...'
+                        : '+ Custom Chapter (Write your own)...'}
+                    </option>
                   </select>
-                  <div className="mt-1.5 flex gap-1.5">
+                  {(vChapterId === '__custom__' || vChapters.length === 0) ? (
                     <input
                       type="text"
-                      value={quickChapterName}
-                      onChange={(e) => setQuickChapterName(e.target.value)}
-                      placeholder="New chapter name..."
-                      className="flex-1 px-2.5 py-1 rounded border border-slate-300 text-[11px]"
+                      value={vCustomChapter}
+                      onChange={(e) => setVCustomChapter(e.target.value)}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'নিজস্ব অধ্যায়ের নাম লিখুন (যেমন: Algebra)...'
+                          : 'Type custom chapter name (e.g. Algebra)...'
+                      }
+                      className="mt-1.5 w-full px-3 py-2 rounded-lg border border-[#1D4ED8] text-xs bg-blue-50/30 focus:outline-none"
                     />
-                    <button
-                      type="button"
-                      onClick={() => handleQuickAddChapter(vCourseId, setVChapterId)}
-                      className="px-2.5 py-1 rounded bg-[#0A1633] text-white text-[11px] font-semibold"
-                    >
-                      + Chapter
-                    </button>
-                  </div>
+                  ) : (
+                    <div className="mt-1.5 flex gap-1.5">
+                      <input
+                        type="text"
+                        value={quickChapterName}
+                        onChange={(e) => setQuickChapterName(e.target.value)}
+                        placeholder="Quick add new chapter..."
+                        className="flex-1 px-2.5 py-1 rounded border border-slate-300 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleQuickAddChapter(vCourseId, setVChapterId)}
+                        className="px-2.5 py-1 rounded bg-[#0A1633] text-white text-[11px] font-semibold"
+                      >
+                        + Chapter
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <div>
@@ -1577,11 +1684,35 @@ export function AdminPanel({
                 <select value={lcCourseId} onChange={(e) => setLcCourseId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
                   {courses.map((c) => <option key={c.id} value={c.id}>{c.classLevel} · {c.title}</option>)}
                 </select>
-                <select value={lcChapterId} onChange={(e) => setLcChapterId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
-                  <option value="">Select Chapter...</option>
-                  {lcChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)}
+                <select
+                  value={lcChapterId}
+                  onChange={(e) => setLcChapterId(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                >
+                  {lcChapters.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.title}
+                    </option>
+                  ))}
+                  <option value="__custom__">
+                    {lang === 'bn'
+                      ? '+ কাস্টম অধ্যায় (নিজে লিখুন)...'
+                      : '+ Custom Chapter (Write your own)...'}
+                  </option>
                 </select>
-                <input required value={lcTitle} onChange={(e) => setLcTitle(e.target.value)} placeholder="Live Class Title" className="px-3 py-2 rounded-lg border border-slate-300" />
+                {(lcChapterId === '__custom__' || !lcChapterId || lcChapters.length === 0) && (
+                  <input
+                    value={lcChapterName}
+                    onChange={(e) => setLcChapterName(e.target.value)}
+                    placeholder={
+                      lang === 'bn'
+                        ? 'নিজস্ব অধ্যায়ের নাম লিখুন (যেমন: Algebra — Part 1/2 এখানে সেভ হবে)'
+                        : 'Type custom chapter name (e.g. Algebra — Part 1/2 groups here)'
+                    }
+                    className="px-3 py-2 rounded-lg border border-[#1D4ED8] bg-blue-50/30 sm:col-span-2 focus:outline-none"
+                  />
+                )}
+                <input required value={lcTitle} onChange={(e) => setLcTitle(e.target.value)} placeholder="Live Class Title (e.g. Trigonometry Part 1)" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input value={lcTitleBn} onChange={(e) => setLcTitleBn(e.target.value)} placeholder="শিরোনাম (বাংলা)" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input value={lcTeacher} onChange={(e) => setLcTeacher(e.target.value)} placeholder="Instructor Name" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input type="datetime-local" required value={lcDateTime} onChange={(e) => setLcDateTime(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300" />
@@ -1945,13 +2076,34 @@ export function AdminPanel({
                 <select value={mCourseId} onChange={(e) => setMCourseId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
                   {courses.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
                 </select>
-                <select value={mChapterId} onChange={(e) => setMChapterId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
-                  {mChapters.length === 0 ? (
-                    <option value="">Chapter 1 (Auto-create on upload)</option>
-                  ) : (
-                    mChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)
-                  )}
+                <select
+                  value={mChapterId}
+                  onChange={(e) => setMChapterId(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                >
+                  {mChapters.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.title}
+                    </option>
+                  ))}
+                  <option value="__custom__">
+                    {lang === 'bn'
+                      ? '+ কাস্টম অধ্যায় (নিজে লিখুন)...'
+                      : '+ Custom Chapter (Write your own)...'}
+                  </option>
                 </select>
+                {(mChapterId === '__custom__' || mChapters.length === 0) && (
+                  <input
+                    value={mCustomChapter}
+                    onChange={(e) => setMCustomChapter(e.target.value)}
+                    placeholder={
+                      lang === 'bn'
+                        ? 'নিজস্ব অধ্যায়ের নাম লিখুন (যেমন: Algebra)...'
+                        : 'Type custom chapter name...'
+                    }
+                    className="px-3 py-2 rounded-lg border border-[#1D4ED8] bg-blue-50/30 sm:col-span-2 focus:outline-none"
+                  />
+                )}
                 <input required value={mTitle} onChange={(e) => setMTitle(e.target.value)} placeholder="Material Title (English)" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input value={mTitleBn} onChange={(e) => setMTitleBn(e.target.value)} placeholder="ম্যাটেরিয়ালের নাম (বাংলা)" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <select value={mType} onChange={(e) => setMType(e.target.value as MaterialType)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white sm:col-span-2">
