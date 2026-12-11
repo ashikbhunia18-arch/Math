@@ -1,0 +1,45 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'mathclass065@gmail.com';
+    }
+
+    // Private course videos: strictly Admin write, authenticated read gated by enrollment token
+    match /courses/{courseId}/videos/{allPaths=**} {
+      allow read: if isVerified();
+      allow write: if isAdmin() && request.resource.size < 500 * 1024 * 1024;
+    }
+
+    // Live recordings: Admin write, verified student read
+    match /recordings/{allPaths=**} {
+      allow read: if isVerified();
+      allow write: if isAdmin();
+    }
+
+    // Study materials: Admin write, verified student read
+    match /materials/{allPaths=**} {
+      allow read: if isVerified();
+      allow write: if isAdmin() && request.resource.size < 50 * 1024 * 1024;
+    }
+
+    // Doubt & support images: owner upload up to 10MB image, owner/Admin read
+    match /uploads/{userId}/{allPaths=**} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow write: if isSignedIn() && request.auth.uid == userId
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

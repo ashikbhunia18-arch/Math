@@ -1,0 +1,6 @@
+{
+  "name": "NEXT STEP",
+  "description": "NEXT STEP — Your Learning, Your Future. Complete bilingual (Bengali & English) online education platform with self-hosted private video lessons, LiveKit live classrooms, automatic Egress recording, Razorpay checkout, and Android Capacitor security.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

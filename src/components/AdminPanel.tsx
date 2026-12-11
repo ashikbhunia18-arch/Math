@@ -1,0 +1,2168 @@
+import React, { useEffect, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  BarChart3,
+  Bell,
+  BookOpen,
+  CheckCircle2,
+  CreditCard,
+  Eye,
+  FileText,
+  FolderPlus,
+  HelpCircle,
+  LayoutDashboard,
+  LifeBuoy,
+  Megaphone,
+  Plus,
+  Radio,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  UserCheck,
+  Users,
+  Video,
+} from 'lucide-react';
+import { apiFetch, db, handleFirestoreError, OperationType } from '../firebase/client';
+import { uploadMediaWithProgress } from '../utils/mediaUpload';
+import { t } from '../i18n/translations';
+import {
+  ADMIN_EMAIL,
+  CLASS_LEVELS,
+  type Announcement,
+  type AppNotification,
+  type AppView,
+  type Chapter,
+  type ClassLevel,
+  type Course,
+  type Doubt,
+  type DoubtReply,
+  type Enrollment,
+  type Language,
+  type Lesson,
+  type LiveClass,
+  type MaterialType,
+  type PaymentRecord,
+  type Recording,
+  type StudyMaterial,
+  type SupportMessage,
+  type SupportTicket,
+  type UserProfile,
+  type WebsiteSettings,
+} from '../types/lms';
+import {
+  APP_LOGO_SRC,
+  COURSE_LITERATURE_SRC,
+  COURSE_MATH_SRC,
+  COURSE_SCIENCE_SRC,
+  SPLASH_BANNER_SRC,
+} from './BrandMark';
+
+interface AdminPanelProps {
+  user: UserProfile;
+  lang: Language;
+  activeView: AppView;
+  onNavigate: (view: AppView) => void;
+  courses: Course[];
+  chapters: Chapter[];
+  lessons: Lesson[];
+  enrollments: Enrollment[];
+  payments: PaymentRecord[];
+  liveClasses: LiveClass[];
+  recordings: Recording[];
+  doubts: Doubt[];
+  materials: StudyMaterial[];
+  tickets: SupportTicket[];
+  announcements: Announcement[];
+  students: UserProfile[];
+  settings: WebsiteSettings | null;
+  onEnterLiveClass: (lc: LiveClass) => void;
+}
+
+export function AdminPanel({
+  user,
+  lang,
+  activeView,
+  onNavigate,
+  courses,
+  chapters,
+  lessons,
+  enrollments,
+  payments,
+  liveClasses,
+  recordings,
+  doubts,
+  materials,
+  tickets,
+  announcements,
+  students,
+  settings,
+  onEnterLiveClass,
+}: AdminPanelProps) {
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errMsg, setErrMsg] = useState('');
+
+  // Course creation / edit state
+  const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
+  const [cTitle, setCTitle] = useState('');
+  const [cTitleBn, setCTitleBn] = useState('');
+  const [cClass, setCClass] = useState<ClassLevel>('Class 10');
+  const [cSubject, setCSubject] = useState('Mathematics');
+  const [cSubjectBn, setCSubjectBn] = useState('গণিত');
+  const [cTeacher, setCTeacher] = useState('NEXT STEP Faculty');
+  const [cDesc, setCDesc] = useState('');
+  const [cDescBn, setCDescBn] = useState('');
+  const [cDuration, setCDuration] = useState('6 Months');
+  const [cPrice, setCPrice] = useState(999);
+  const [cIsFree, setCIsFree] = useState(false);
+  const [cIsPublished, setCIsPublished] = useState(true);
+  const [cIsPopular, setCIsPopular] = useState(true);
+  const [cThumb, setCThumb] = useState(COURSE_MATH_SRC);
+
+  // Chapter modal/inline form
+  const [chapterCourseId, setChapterCourseId] = useState('');
+  const [chTitle, setChTitle] = useState('');
+  const [chTitleBn, setChTitleBn] = useState('');
+
+  // Video Upload state (Multiple upload queue with progress)
+  const [vClassFilter, setVClassFilter] = useState<string>('all');
+  const [vLibraryCourseFilter, setVLibraryCourseFilter] = useState<string>('all');
+  const [vCourseId, setVCourseId] = useState('');
+  const [vChapterId, setVChapterId] = useState('');
+  const [vTitle, setVTitle] = useState('');
+  const [vTitleBn, setVTitleBn] = useState('');
+  const [vFreePreview, setVFreePreview] = useState(false);
+  const [vFiles, setVFiles] = useState<File[]>([]);
+  const [uploadingVideos, setUploadingVideos] = useState(false);
+  const [quickChapterName, setQuickChapterName] = useState('');
+  const [uploadQueueStatus, setUploadQueueStatus] = useState<
+    { name: string; progress: number; state: 'pending' | 'uploading' | 'done' | 'error'; error?: string }[]
+  >([]);
+  const [previewLessonUrl, setPreviewLessonUrl] = useState('');
+  const [replacingLessonId, setReplacingLessonId] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+
+  // Live Class scheduling state
+  const [lcCourseId, setLcCourseId] = useState('');
+  const [lcChapterId, setLcChapterId] = useState('');
+  const [lcTitle, setLcTitle] = useState('');
+  const [lcTitleBn, setLcTitleBn] = useState('');
+  const [lcTeacher, setLcTeacher] = useState('NEXT STEP Live Faculty');
+  const [lcDateTime, setLcDateTime] = useState('');
+
+  // Recording preview state
+  const [recPreviewUrl, setRecPreviewUrl] = useState('');
+  const [recPreviewTitle, setRecPreviewTitle] = useState('');
+
+  // Enrollment manual form
+  const [enrUserId, setEnrUserId] = useState('');
+  const [enrCourseId, setEnrCourseId] = useState('');
+
+  // Doubt & Support thread state
+  const [activeDoubt, setActiveDoubt] = useState<Doubt | null>(null);
+  const [doubtReplies, setDoubtReplies] = useState<DoubtReply[]>([]);
+  const [doubtReplyText, setDoubtReplyText] = useState('');
+  const [doubtSolFile, setDoubtSolFile] = useState<File | null>(null);
+
+  const [activeTicket, setActiveTicket] = useState<SupportTicket | null>(null);
+  const [ticketMsgs, setTicketMsgs] = useState<SupportMessage[]>([]);
+  const [ticketReplyText, setTicketReplyText] = useState('');
+
+  // Materials upload
+  const [mCourseId, setMCourseId] = useState('');
+  const [mChapterId, setMChapterId] = useState('');
+  const [mTitle, setMTitle] = useState('');
+  const [mTitleBn, setMTitleBn] = useState('');
+  const [mType, setMType] = useState<MaterialType>('pdf_note');
+  const [mIsFree, setMIsFree] = useState(false);
+  const [mFile, setMFile] = useState<File | null>(null);
+  const [uploadingMaterial, setUploadingMaterial] = useState(false);
+  const [mUploadProgress, setMUploadProgress] = useState(0);
+
+  // Notifications & Announcements
+  const [nTitle, setNTitle] = useState('');
+  const [nTitleBn, setNTitleBn] = useState('');
+  const [nMessage, setNMessage] = useState('');
+  const [nMessageBn, setNMessageBn] = useState('');
+  const [nType, setNType] = useState<AppNotification['type']>('announcement');
+
+  const [aTitle, setATitle] = useState('');
+  const [aTitleBn, setATitleBn] = useState('');
+  const [aBody, setABody] = useState('');
+  const [aBodyBn, setABodyBn] = useState('');
+  const [aPinned, setAPinned] = useState(true);
+
+  // Settings
+  const [sSiteName, setSSiteName] = useState(settings?.siteName || 'NEXT STEP');
+  const [sTagline, setSTagline] = useState(settings?.tagline || 'Your Learning, Your Future.');
+  const [sTaglineBn, setSTaglineBn] = useState(settings?.taglineBn || 'তোমার শিক্ষা, তোমার ভবিষ্যৎ।');
+  const [sEmail, setSEmail] = useState(settings?.supportEmail || 'support@nextstep.edu.in');
+  const [sPhone, setSPhone] = useState(settings?.supportPhone || '+91 98000 00065');
+  const [sAddress, setSAddress] = useState(settings?.officeAddress || 'Kolkata, West Bengal, India');
+  const [sDefaultLang, setSDefaultLang] = useState<Language>(settings?.defaultLanguage || 'bn');
+
+  useEffect(() => {
+    if (courses.length > 0) {
+      if (!chapterCourseId) setChapterCourseId(courses[0].id);
+      if (!vCourseId) setVCourseId(courses[0].id);
+      if (!lcCourseId) setLcCourseId(courses[0].id);
+      if (!mCourseId) setMCourseId(courses[0].id);
+      if (!enrCourseId) setEnrCourseId(courses[0].id);
+    }
+  }, [courses, chapterCourseId, vCourseId, lcCourseId, mCourseId, enrCourseId]);
+
+  // Keep class-filtered course selection in sync
+  useEffect(() => {
+    const matching = courses.filter((c) => vClassFilter === 'all' || c.classLevel === vClassFilter);
+    if (matching.length > 0 && !matching.some((c) => c.id === vCourseId)) {
+      setVCourseId(matching[0].id);
+    }
+  }, [vClassFilter, courses, vCourseId]);
+
+  // Auto-select first chapter whenever course or chapter list changes
+  useEffect(() => {
+    const list = chapters.filter((ch) => ch.courseId === vCourseId);
+    if (list.length > 0 && !list.some((ch) => ch.id === vChapterId)) {
+      setVChapterId(list[0].id);
+    } else if (list.length === 0 && vChapterId) {
+      setVChapterId('');
+    }
+  }, [vCourseId, chapters, vChapterId]);
+
+  useEffect(() => {
+    const list = chapters.filter((ch) => ch.courseId === lcCourseId);
+    if (list.length > 0 && !list.some((ch) => ch.id === lcChapterId)) {
+      setLcChapterId(list[0].id);
+    } else if (list.length === 0 && lcChapterId) {
+      setLcChapterId('');
+    }
+  }, [lcCourseId, chapters, lcChapterId]);
+
+  useEffect(() => {
+    const list = chapters.filter((ch) => ch.courseId === mCourseId);
+    if (list.length > 0 && !list.some((ch) => ch.id === mChapterId)) {
+      setMChapterId(list[0].id);
+    } else if (list.length === 0 && mChapterId) {
+      setMChapterId('');
+    }
+  }, [mCourseId, chapters, mChapterId]);
+
+  const toMillis = (ts: unknown): number => {
+    if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+      return (ts as { toMillis: () => number }).toMillis();
+    }
+    return 0;
+  };
+
+  useEffect(() => {
+    if (!activeDoubt) return;
+    const q = query(
+      collection(db, 'doubt_replies'),
+      where('doubtId', '==', activeDoubt.id),
+      limit(50),
+    );
+    return onSnapshot(q, (snap) =>
+      setDoubtReplies(
+        snap.docs
+          .map((d) => d.data() as DoubtReply)
+          .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
+      ),
+    );
+  }, [activeDoubt]);
+
+  useEffect(() => {
+    if (!activeTicket) return;
+    const q = query(
+      collection(db, 'support_messages'),
+      where('ticketId', '==', activeTicket.id),
+      limit(50),
+    );
+    return onSnapshot(q, (snap) =>
+      setTicketMsgs(
+        snap.docs
+          .map((d) => d.data() as SupportMessage)
+          .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
+      ),
+    );
+  }, [activeTicket]);
+
+  // Verify strict Admin boundary
+  if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) {
+    return (
+      <div className="bg-white border border-red-200 rounded-2xl p-10 text-center max-w-lg mx-auto">
+        <ShieldCheck className="w-10 h-10 text-red-600 mx-auto mb-3" />
+        <h2 className="text-xl font-bold text-[#0A1633] mb-2">Unauthorized Access</h2>
+        <p className="text-sm text-slate-600">
+          Admin privileges are restricted strictly to the verified {ADMIN_EMAIL} Google account.
+        </p>
+      </div>
+    );
+  }
+
+  const notifyAll = async (
+    type: AppNotification['type'],
+    title: string,
+    titleBn: string,
+    message: string,
+    messageBn: string,
+    linkView = 'all_courses',
+  ) => {
+    const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await setDoc(doc(db, 'notifications', id), {
+      id,
+      userId: 'all',
+      type,
+      title: title.slice(0, 180),
+      titleBn: titleBn.slice(0, 200),
+      message: message.slice(0, 600),
+      messageBn: messageBn.slice(0, 600),
+      isRead: false,
+      linkView,
+      createdAt: serverTimestamp(),
+    });
+  };
+
+  const resetCourseForm = () => {
+    setEditingCourseId(null);
+    setCTitle('');
+    setCTitleBn('');
+    setCClass('Class 10');
+    setCSubject('Mathematics');
+    setCSubjectBn('গণিত');
+    setCTeacher('NEXT STEP Faculty');
+    setCDesc('');
+    setCDescBn('');
+    setCDuration('6 Months');
+    setCPrice(999);
+    setCIsFree(false);
+    setCIsPublished(true);
+    setCIsPopular(true);
+    setCThumb(COURSE_MATH_SRC);
+  };
+
+  const syncCoursePublishFlags = async (courseId: string, published: boolean) => {
+    const chUpdates = chapters
+      .filter((ch) => ch.courseId === courseId && ch.isPublished !== published)
+      .map((ch) =>
+        updateDoc(doc(db, 'chapters', ch.id), {
+          isPublished: published,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {}),
+      );
+    const lesUpdates = lessons
+      .filter((l) => l.courseId === courseId && l.isPublished !== published)
+      .map((l) =>
+        updateDoc(doc(db, 'lessons', l.id), {
+          isPublished: published,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {}),
+      );
+    await Promise.all([...chUpdates, ...lesUpdates]);
+  };
+
+  const handleSaveCourse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      const id = editingCourseId || `crs_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const existing = courses.find((c) => c.id === id);
+      const finalPrice = cIsFree ? 0 : Math.max(0, Number(cPrice) || 0);
+      await setDoc(
+        doc(db, 'courses', id),
+        {
+          id,
+          title: cTitle.trim().slice(0, 160),
+          titleBn: (cTitleBn || cTitle).trim().slice(0, 200),
+          classLevel: cClass,
+          subject: cSubject.trim().slice(0, 80),
+          subjectBn: (cSubjectBn || cSubject).trim().slice(0, 80),
+          teacherName: cTeacher.trim().slice(0, 100),
+          description: cDesc.trim().slice(0, 3000),
+          descriptionBn: (cDescBn || cDesc).trim().slice(0, 3000),
+          thumbnailUrl: cThumb.trim().slice(0, 500),
+          durationLabel: cDuration.trim().slice(0, 64),
+          price: finalPrice,
+          isFree: cIsFree || finalPrice === 0,
+          isPublished: cIsPublished,
+          isPopular: cIsPopular,
+          validityDays: 365,
+          createdBy: existing?.createdBy || user.uid,
+          createdAt: existing?.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      if (editingCourseId) {
+        await syncCoursePublishFlags(id, cIsPublished);
+      }
+
+      if (!editingCourseId && cIsPublished) {
+        await notifyAll(
+          'new_course',
+          `New Course: ${cTitle}`,
+          `নতুন কোর্স যুক্ত হয়েছে: ${cTitleBn || cTitle}`,
+          `${cClass} · ${cSubject} is now open for enrollment.`,
+          `${cClass} · ${cSubjectBn || cSubject} কোর্সটি এখন উন্মুক্ত।`,
+          'all_courses',
+        );
+      }
+
+      setStatusMsg(editingCourseId ? 'Course updated.' : 'Course created successfully.');
+      resetCourseForm();
+      onNavigate('admin_courses');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteCourse = async (courseId: string) => {
+    if (!window.confirm('Delete this course permanently?')) return;
+    try {
+      await deleteDoc(doc(db, 'courses', courseId));
+      setStatusMsg('Course deleted.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `courses/${courseId}`);
+    }
+  };
+
+  const handleAddChapter = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chapterCourseId || !chTitle.trim()) return;
+    const id = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const nextOrder = chapters.filter((c) => c.courseId === chapterCourseId).length + 1;
+    const coursePublished = courses.find((c) => c.id === chapterCourseId)?.isPublished ?? true;
+    await setDoc(doc(db, 'chapters', id), {
+      id,
+      courseId: chapterCourseId,
+      title: chTitle.trim().slice(0, 160),
+      titleBn: (chTitleBn || chTitle).trim().slice(0, 200),
+      orderIndex: nextOrder,
+      isPublished: coursePublished,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    setChTitle('');
+    setChTitleBn('');
+    setStatusMsg('Chapter added.');
+  };
+
+  const ensureChapterExists = async (targetCourseId: string, selectedChapterId: string, customTitle?: string): Promise<string> => {
+    if (selectedChapterId) return selectedChapterId;
+    const existing = chapters.find((ch) => ch.courseId === targetCourseId);
+    if (existing) return existing.id;
+    const chId = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const coursePublished = courses.find((c) => c.id === targetCourseId)?.isPublished ?? true;
+    const label = (customTitle || 'Chapter 1').trim().slice(0, 160);
+    await setDoc(doc(db, 'chapters', chId), {
+      id: chId,
+      courseId: targetCourseId,
+      title: label,
+      titleBn: label === 'Chapter 1' ? 'অধ্যায় ১' : label,
+      orderIndex: 1,
+      isPublished: coursePublished,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return chId;
+  };
+
+  const handleQuickAddChapter = async (targetCourseId: string, setter: (id: string) => void) => {
+    if (!targetCourseId || !quickChapterName.trim()) return;
+    setErrMsg('');
+    try {
+      const chId = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextOrder = chapters.filter((c) => c.courseId === targetCourseId).length + 1;
+      const coursePublished = courses.find((c) => c.id === targetCourseId)?.isPublished ?? true;
+      await setDoc(doc(db, 'chapters', chId), {
+        id: chId,
+        courseId: targetCourseId,
+        title: quickChapterName.trim().slice(0, 160),
+        titleBn: quickChapterName.trim().slice(0, 200),
+        orderIndex: nextOrder,
+        isPublished: coursePublished,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setter(chId);
+      setQuickChapterName('');
+      setStatusMsg('Chapter created.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUploadVideos = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vCourseId) {
+      setErrMsg('Please create or select a course first.');
+      return;
+    }
+    if (vFiles.length === 0) {
+      setErrMsg('Please choose at least one video file (MP4, MOV, WebM, MKV).');
+      return;
+    }
+    setErrMsg('');
+    setStatusMsg('');
+    setUploadingVideos(true);
+
+    let resolvedChapterId = vChapterId;
+    try {
+      resolvedChapterId = await ensureChapterExists(vCourseId, vChapterId);
+      setVChapterId(resolvedChapterId);
+    } catch (err) {
+      setUploadingVideos(false);
+      setErrMsg(err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    const queue = vFiles.map((f) => ({ name: f.name, progress: 0, state: 'pending' as const }));
+    setUploadQueueStatus(queue);
+
+    let anySuccess = false;
+    for (let i = 0; i < vFiles.length; i++) {
+      const file = vFiles[i];
+      setUploadQueueStatus((prev) =>
+        prev.map((q, idx) => (idx === i ? { ...q, state: 'uploading' } : q)),
+      );
+      try {
+        const up = await uploadMediaWithProgress(
+          file,
+          'video',
+          vCourseId,
+          resolvedChapterId,
+          vFreePreview,
+          (pct) => {
+            setUploadQueueStatus((prev) =>
+              prev.map((q, idx) => (idx === i ? { ...q, progress: pct } : q)),
+            );
+          },
+        );
+
+        if (replacingLessonId && i === 0) {
+          const oldLesson = lessons.find((l) => l.id === replacingLessonId);
+          if (oldLesson) {
+            const oldMediaId = oldLesson.videoStoragePath.split('/').pop();
+            if (oldMediaId) await apiFetch(`/api/media/${oldMediaId}`, { method: 'DELETE' });
+            await updateDoc(doc(db, 'lessons', replacingLessonId), {
+              videoStoragePath: up.storagePath,
+              videoFileName: up.fileName,
+              videoMimeType: up.mimeType,
+              videoSizeBytes: up.sizeBytes,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          setReplacingLessonId(null);
+        } else {
+          const lessonId = `les_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`;
+          const baseName = file.name.replace(/\.[^.]+$/, '');
+          const lessonTitle = vFiles.length === 1 && vTitle.trim() ? vTitle.trim() : baseName;
+          const nextOrder = lessons.filter((l) => l.chapterId === resolvedChapterId).length + 1 + i;
+
+          const coursePublished = courses.find((c) => c.id === vCourseId)?.isPublished ?? true;
+
+          await setDoc(doc(db, 'lessons', lessonId), {
+            id: lessonId,
+            courseId: vCourseId,
+            chapterId: resolvedChapterId,
+            title: lessonTitle.slice(0, 180),
+            titleBn: (vFiles.length === 1 && vTitleBn.trim() ? vTitleBn.trim() : lessonTitle).slice(0, 200),
+            orderIndex: nextOrder,
+            durationSeconds: 0,
+            isFreePreview: vFreePreview,
+            isPublished: coursePublished,
+            videoStoragePath: up.storagePath,
+            videoMimeType: up.mimeType,
+            videoFileName: up.fileName,
+            videoSizeBytes: up.sizeBytes,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          await notifyAll(
+            'new_video',
+            `New Lesson: ${lessonTitle}`,
+            `নতুন ভিডিও ক্লাস: ${lessonTitle}`,
+            'A new self-hosted video lesson is now available.',
+            'একটি নতুন ভিডিও লেসন যুক্ত করা হয়েছে।',
+            'all_courses',
+          );
+        }
+
+        anySuccess = true;
+        setUploadQueueStatus((prev) =>
+          prev.map((q, idx) => (idx === i ? { ...q, progress: 100, state: 'done' } : q)),
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setUploadQueueStatus((prev) =>
+          prev.map((q, idx) => (idx === i ? { ...q, state: 'error', error: message } : q)),
+        );
+        setErrMsg(message);
+      }
+    }
+
+    setUploadingVideos(false);
+    if (anySuccess) {
+      setVFiles([]);
+      setVTitle('');
+      setVTitleBn('');
+      setStatusMsg('Video uploaded and published to course library.');
+    }
+  };
+
+  const handleDeleteLesson = async (lesson: Lesson) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    const key = `lesson:${lesson.id}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    try {
+      await deleteDoc(doc(db, 'lessons', lesson.id));
+      const mediaId = lesson.videoStoragePath?.split('/').pop();
+      if (mediaId) await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => {});
+      setPreviewLessonUrl('');
+      if (replacingLessonId === lesson.id) setReplacingLessonId(null);
+      setConfirmDeleteKey(null);
+      setStatusMsg(`Lesson video "${lesson.title}" deleted.`);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : 'Failed to delete lesson video.');
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  const handleDeleteLiveClass = async (lc: LiveClass) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    const key = `live:${lc.id}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    try {
+      await deleteDoc(doc(db, 'live_classes', lc.id));
+      setConfirmDeleteKey(null);
+      setStatusMsg(`Live class "${lc.title}" deleted.`);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : 'Failed to delete live class.');
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  const handleDeleteRecording = async (rec: Recording) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    const key = `rec:${rec.id}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    try {
+      await deleteDoc(doc(db, 'recordings', rec.id));
+      const mediaId = rec.storagePath?.split('/').pop();
+      if (mediaId) await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => {});
+      if (recPreviewTitle === rec.title) {
+        setRecPreviewUrl('');
+        setRecPreviewTitle('');
+      }
+      setConfirmDeleteKey(null);
+      setStatusMsg(`Saved live class recording "${rec.title}" deleted.`);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : 'Failed to delete recording.');
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  const handlePreviewMedia = async (storagePath: string, courseId: string, onUrl: (u: string) => void) => {
+    const mediaId = storagePath.split('/').pop() || '';
+    const resp = await apiFetch('/api/media/access-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mediaId, courseId, isFreePreview: true }),
+    });
+    const data = await resp.json();
+    if (resp.ok) onUrl(data.streamUrl);
+    else setErrMsg(data.error || 'Preview unavailable');
+  };
+
+  const handleCreateLiveClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lcCourseId || !lcTitle.trim() || !lcDateTime) {
+      setErrMsg('Please fill in course, live class title, and date/time.');
+      return;
+    }
+    const resolvedCh = await ensureChapterExists(lcCourseId, lcChapterId);
+    const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const roomName = `nextstep_room_${id}`;
+    await setDoc(doc(db, 'live_classes', id), {
+      id,
+      courseId: lcCourseId,
+      chapterId: resolvedCh,
+      title: lcTitle.trim().slice(0, 180),
+      titleBn: (lcTitleBn || lcTitle).trim().slice(0, 200),
+      teacherName: lcTeacher.trim().slice(0, 100),
+      scheduledAt: lcDateTime,
+      status: 'scheduled',
+      roomName,
+      recordingStatus: 'idle',
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await notifyAll(
+      'upcoming_live',
+      `Upcoming Live: ${lcTitle}`,
+      `আসন্ন লাইভ ক্লাস: ${lcTitleBn || lcTitle}`,
+      `Scheduled for ${new Date(lcDateTime).toLocaleString()}`,
+      `সময়: ${new Date(lcDateTime).toLocaleString()}`,
+      'live_classes',
+    );
+    setLcTitle('');
+    setLcTitleBn('');
+    setStatusMsg('Live class scheduled and students notified.');
+  };
+
+  const handleTogglePublishRecording = async (rec: Recording) => {
+    const nextPub = !rec.isPublished;
+    await updateDoc(doc(db, 'recordings', rec.id), {
+      isPublished: nextPub,
+      updatedAt: serverTimestamp(),
+    });
+    if (nextPub) {
+      await notifyAll(
+        'recording_published',
+        `Recording Published: ${rec.title}`,
+        `রেকর্ডিং প্রকাশিত হয়েছে: ${rec.titleBn || rec.title}`,
+        'Watch the recorded live class from My Courses.',
+        'এখন আমার কোর্স থেকে রেকর্ডেড ক্লাসটি দেখতে পারবেন।',
+        'recorded_classes',
+      );
+    }
+    setStatusMsg(nextPub ? 'Recording published to students.' : 'Recording unpublished.');
+  };
+
+  const handleManualEnroll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!enrUserId || !enrCourseId) return;
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      const resp = await apiFetch('/api/enrollments/register-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: enrUserId, courseId: enrCourseId, source: 'admin' }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setErrMsg(data.error || 'Failed to register access');
+        return;
+      }
+      const id = `enr_${enrUserId}_${enrCourseId}`;
+      const enrRef = doc(db, 'enrollments', id);
+      const existingEnr = await getDoc(enrRef).catch(() => null);
+      const exp = new Date();
+      exp.setDate(exp.getDate() + 365);
+      await setDoc(enrRef, {
+        id,
+        userId: enrUserId,
+        courseId: enrCourseId,
+        status: 'active',
+        source: 'admin',
+        verificationProof: data.verificationProof,
+        expiresAt: exp.toISOString(),
+        createdAt: existingEnr?.exists()
+          ? existingEnr.data()?.createdAt || serverTimestamp()
+          : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setStatusMsg('Student enrolled manually.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApproveRefund = async (pay: PaymentRecord) => {
+    await apiFetch('/api/payments/admin-refund', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId: pay.razorpayOrderId,
+        userId: pay.userId,
+        courseId: pay.courseId,
+      }),
+    });
+    await updateDoc(doc(db, 'payments', pay.id), {
+      status: 'refunded',
+      updatedAt: serverTimestamp(),
+    });
+    const enrId = `enr_${pay.userId}_${pay.courseId}`;
+    await updateDoc(doc(db, 'enrollments', enrId), {
+      status: 'refunded',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+    setStatusMsg('Refund processed and enrollment revoked.');
+  };
+
+  const handleReplyDoubt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeDoubt || !doubtReplyText.trim()) return;
+    let solUrl = '';
+    if (doubtSolFile) {
+      const up = await uploadMediaWithProgress(doubtSolFile, 'image', activeDoubt.courseId, activeDoubt.chapterId, false, () => {});
+      const tokResp = await apiFetch('/api/media/access-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mediaId: up.mediaId, courseId: activeDoubt.courseId }),
+      });
+      const tokData = await tokResp.json();
+      solUrl = tokData.streamUrl || '';
+    }
+    const repId = `drep_${Date.now()}`;
+    await setDoc(doc(db, 'doubt_replies', repId), {
+      id: repId,
+      doubtId: activeDoubt.id,
+      ownerId: activeDoubt.userId,
+      userId: user.uid,
+      userName: user.displayName,
+      senderRole: 'admin',
+      message: doubtReplyText.trim().slice(0, 3000),
+      ...(solUrl ? { solutionImageUrl: solUrl } : {}),
+      createdAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'doubts', activeDoubt.id), {
+      status: 'answered',
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'notifications', `notif_dbt_${Date.now()}`), {
+      id: `notif_dbt_${Date.now()}`,
+      userId: activeDoubt.userId,
+      type: 'doubt_answered',
+      title: `Doubt Answered: ${activeDoubt.title}`,
+      titleBn: `আপনার ডাউটের উত্তর দেওয়া হয়েছে: ${activeDoubt.title}`,
+      message: doubtReplyText.trim().slice(0, 200),
+      isRead: false,
+      linkView: 'doubts',
+      createdAt: serverTimestamp(),
+    });
+    setDoubtReplyText('');
+    setDoubtSolFile(null);
+    setStatusMsg('Doubt reply sent and student notified.');
+  };
+
+  const handleUploadMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mCourseId) {
+      setErrMsg('Please create or select a course first.');
+      return;
+    }
+    if (!mFile) {
+      setErrMsg('Please select a PDF, document, or image file.');
+      return;
+    }
+    if (!mTitle.trim()) {
+      setErrMsg('Please enter a material title.');
+      return;
+    }
+    setErrMsg('');
+    setStatusMsg('');
+    setUploadingMaterial(true);
+    setMUploadProgress(0);
+    try {
+      const resolvedCh = await ensureChapterExists(mCourseId, mChapterId);
+      setMChapterId(resolvedCh);
+      const up = await uploadMediaWithProgress(mFile, 'material', mCourseId, resolvedCh, mIsFree, setMUploadProgress);
+      const matId = `mat_${Date.now()}`;
+      await setDoc(doc(db, 'study_materials', matId), {
+        id: matId,
+        courseId: mCourseId,
+        chapterId: resolvedCh,
+        title: mTitle.trim().slice(0, 180),
+        titleBn: (mTitleBn || mTitle).trim().slice(0, 200),
+        materialType: mType,
+        fileUrl: up.storagePath,
+        fileName: up.fileName,
+        isFree: mIsFree,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setMTitle('');
+      setMTitleBn('');
+      setMFile(null);
+      setMUploadProgress(0);
+      setStatusMsg('Study material uploaded successfully.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingMaterial(false);
+    }
+  };
+
+  const handleReplyTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTicket || !ticketReplyText.trim()) return;
+    const msgId = `smsg_${Date.now()}`;
+    await setDoc(doc(db, 'support_messages', msgId), {
+      id: msgId,
+      ticketId: activeTicket.id,
+      ownerId: activeTicket.userId,
+      userId: user.uid,
+      userName: user.displayName,
+      senderRole: 'admin',
+      message: ticketReplyText.trim().slice(0, 3000),
+      createdAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'support_tickets', activeTicket.id), {
+      status: 'in_progress',
+      updatedAt: serverTimestamp(),
+    });
+    setTicketReplyText('');
+  };
+
+  const verifiedPayments = payments.filter((p) => p.status === 'verified');
+  const totalRevenue = verifiedPayments.reduce((acc, p) => acc + (p.amount || 0), 0);
+  const pendingDoubts = doubts.filter((d) => d.status === 'open').length;
+  const openTickets = tickets.filter((tk) => tk.status !== 'closed').length;
+
+  const adminMenu: { id: AppView; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'admin_dashboard', label: t(lang, 'admDashboard'), icon: LayoutDashboard },
+    { id: 'admin_courses', label: t(lang, 'admCourses'), icon: BookOpen },
+    { id: 'admin_add_course', label: t(lang, 'admAddCourse'), icon: FolderPlus },
+    { id: 'admin_video_upload', label: t(lang, 'admVideoUpload'), icon: Upload },
+    { id: 'admin_live_classes', label: t(lang, 'admLiveClasses'), icon: Radio },
+    { id: 'admin_recorded_classes', label: t(lang, 'admRecordedClasses'), icon: Video },
+    { id: 'admin_students', label: t(lang, 'admStudents'), icon: Users },
+    { id: 'admin_enrollments', label: t(lang, 'admEnrollments'), icon: UserCheck },
+    { id: 'admin_payments', label: t(lang, 'admPayments'), icon: CreditCard },
+    { id: 'admin_doubts', label: t(lang, 'admDoubts'), icon: HelpCircle },
+    { id: 'admin_materials', label: t(lang, 'admMaterials'), icon: FileText },
+    { id: 'admin_support', label: t(lang, 'admSupport'), icon: LifeBuoy },
+    { id: 'admin_notifications', label: t(lang, 'admNotifications'), icon: Bell },
+    { id: 'admin_announcements', label: t(lang, 'admAnnouncements'), icon: Megaphone },
+    { id: 'admin_settings', label: t(lang, 'admSettings'), icon: Settings },
+    { id: 'admin_profile', label: t(lang, 'admProfile'), icon: ShieldCheck },
+  ];
+
+  const vChapters = chapters.filter((c) => c.courseId === vCourseId);
+  const lcChapters = chapters.filter((c) => c.courseId === lcCourseId);
+  const mChapters = chapters.filter((c) => c.courseId === mCourseId);
+
+  return (
+    <div className="grid lg:grid-cols-12 gap-6 items-start">
+      {/* 16-item Admin Navigation */}
+      <aside className="lg:col-span-3 bg-[#0A1633] text-white rounded-2xl p-3 space-y-1">
+        <div className="px-3 py-2.5 border-b border-white/10 mb-2">
+          <div className="text-xs text-blue-300 font-semibold">ADMIN CONSOLE</div>
+          <div className="text-xs text-slate-300 truncate">{user.email}</div>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-1 gap-1">
+          {adminMenu.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => onNavigate(item.id)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-left transition-colors ${
+                  active ? 'bg-[#1D4ED8] text-white' : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Admin Main Content */}
+      <div className="lg:col-span-9 space-y-6">
+        {statusMsg && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4" />
+            <span>{statusMsg}</span>
+          </div>
+        )}
+        {errMsg && (
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+            {errMsg}
+          </div>
+        )}
+
+        {/* 1. Dashboard */}
+        {activeView === 'admin_dashboard' && (
+          <div className="space-y-6">
+            <div className="flex items-center justify-between">
+              <h1 className="font-display text-2xl font-bold text-[#0A1633] flex items-center gap-2">
+                <BarChart3 className="w-6 h-6 text-[#1D4ED8]" />
+                {t(lang, 'admDashboard')}
+              </h1>
+              <button
+                onClick={() => {
+                  resetCourseForm();
+                  onNavigate('admin_add_course');
+                }}
+                className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                {t(lang, 'admAddCourse')}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+              {[
+                { label: lang === 'bn' ? 'মোট শিক্ষার্থী' : 'Total Students', val: students.length },
+                { label: lang === 'bn' ? 'মোট কোর্স' : 'Total Courses', val: courses.length },
+                { label: lang === 'bn' ? 'মোট এনরোলমেন্ট' : 'Total Enrollments', val: enrollments.filter((e) => e.status === 'active').length },
+                { label: lang === 'bn' ? 'ফ্রি কোর্স' : 'Free Courses', val: courses.filter((c) => c.isFree).length },
+                { label: lang === 'bn' ? 'পেইড কোর্স' : 'Paid Courses', val: courses.filter((c) => !c.isFree).length },
+                { label: lang === 'bn' ? 'যাচাইকৃত পেমেন্ট' : 'Verified Payments', val: `${verifiedPayments.length} (₹${totalRevenue})` },
+                { label: lang === 'bn' ? 'অমীমাংসিত ডাউট' : 'Pending Doubts', val: pendingDoubts },
+                { label: lang === 'bn' ? 'খোলা সাপোর্ট টিকিট' : 'Open Tickets', val: openTickets },
+                { label: lang === 'bn' ? 'লাইভ ক্লাস' : 'Live Classes', val: liveClasses.length },
+                { label: lang === 'bn' ? 'রেকর্ডেড ক্লাস' : 'Recorded Classes', val: recordings.length },
+              ].map((stat, idx) => (
+                <div key={idx} className="bg-white border border-slate-200 rounded-xl p-4">
+                  <div className="text-xs text-slate-500 mb-1">{stat.label}</div>
+                  <div className="text-lg font-extrabold font-mono-num text-[#0A1633]">{stat.val}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 2. Course Management + Chapters */}
+        {activeView === 'admin_courses' && (
+          <div className="space-y-6">
+            <div className="flex items-center justify-between">
+              <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'admCourses')}</h1>
+              <button
+                onClick={() => {
+                  resetCourseForm();
+                  onNavigate('admin_add_course');
+                }}
+                className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
+              >
+                + {t(lang, 'admAddCourse')}
+              </button>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-3 px-4">Course</th>
+                      <th className="py-3 px-4">Class / Subject</th>
+                      <th className="py-3 px-4">Price</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {courses.map((c) => (
+                      <tr key={c.id}>
+                        <td className="py-3 px-4 font-semibold text-[#0A1633]">{c.title}</td>
+                        <td className="py-3 px-4 text-slate-600">{c.classLevel} · {c.subject}</td>
+                        <td className="py-3 px-4 font-mono-num">{c.isFree ? 'Free' : `₹${c.price}`}</td>
+                        <td className="py-3 px-4">{c.isPublished ? 'Published' : 'Unpublished'}</td>
+                        <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            onClick={async () => {
+                              const nextPub = !c.isPublished;
+                              await updateDoc(doc(db, 'courses', c.id), {
+                                isPublished: nextPub,
+                                updatedAt: serverTimestamp(),
+                              });
+                              await syncCoursePublishFlags(c.id, nextPub);
+                            }}
+                            className="text-[#1D4ED8] hover:underline font-semibold"
+                          >
+                            {c.isPublished ? t(lang, 'unpublish') : t(lang, 'publish')}
+                          </button>
+                          <button
+                            onClick={() => {
+                              setEditingCourseId(c.id);
+                              setCTitle(c.title);
+                              setCTitleBn(c.titleBn || '');
+                              setCClass(c.classLevel);
+                              setCSubject(c.subject);
+                              setCSubjectBn(c.subjectBn || '');
+                              setCTeacher(c.teacherName);
+                              setCDesc(c.description);
+                              setCDescBn(c.descriptionBn || '');
+                              setCDuration(c.durationLabel || '6 Months');
+                              setCPrice(c.price);
+                              setCIsFree(c.isFree);
+                              setCIsPublished(c.isPublished);
+                              setCIsPopular(Boolean(c.isPopular));
+                              setCThumb(c.thumbnailUrl || COURSE_MATH_SRC);
+                              onNavigate('admin_add_course');
+                            }}
+                            className="text-slate-700 hover:underline font-semibold"
+                          >
+                            {t(lang, 'edit')}
+                          </button>
+                          <button
+                            onClick={() => handleDeleteCourse(c.id)}
+                            className="text-red-600 hover:underline font-semibold"
+                          >
+                            {t(lang, 'delete')}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Chapter Manager */}
+            <form onSubmit={handleAddChapter} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <h2 className="text-base font-bold text-[#0A1633]">Add Course Chapter</h2>
+              <div className="grid sm:grid-cols-3 gap-3">
+                <select
+                  value={chapterCourseId}
+                  onChange={(e) => setChapterCourseId(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>{c.classLevel} · {c.title}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  required
+                  value={chTitle}
+                  onChange={(e) => setChTitle(e.target.value)}
+                  placeholder="Chapter Title (English)"
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-xs"
+                />
+                <input
+                  type="text"
+                  value={chTitleBn}
+                  onChange={(e) => setChTitleBn(e.target.value)}
+                  placeholder="অধ্যায়ের নাম (বাংলা)"
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-xs"
+                />
+              </div>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white text-xs font-semibold">
+                Add Chapter
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* 3. Add / Edit Course */}
+        {activeView === 'admin_add_course' && (
+          <form onSubmit={handleSaveCourse} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <h1 className="font-display text-xl font-bold text-[#0A1633]">
+              {editingCourseId ? 'Edit Course' : t(lang, 'admAddCourse')}
+            </h1>
+            <div className="grid sm:grid-cols-2 gap-4 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">Course Title (English)</label>
+                <input required value={cTitle} onChange={(e) => setCTitle(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Course Title (Bengali)</label>
+                <input value={cTitleBn} onChange={(e) => setCTitleBn(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Class</label>
+                <select value={cClass} onChange={(e) => setCClass(e.target.value as ClassLevel)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  {CLASS_LEVELS.map((cls) => <option key={cls} value={cls}>{cls}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Subject (English / Bengali)</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <input required value={cSubject} onChange={(e) => setCSubject(e.target.value)} placeholder="Mathematics" className="px-3 py-2 rounded-lg border border-slate-300" />
+                  <input value={cSubjectBn} onChange={(e) => setCSubjectBn(e.target.value)} placeholder="গণিত" className="px-3 py-2 rounded-lg border border-slate-300" />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Teacher Name</label>
+                <input required value={cTeacher} onChange={(e) => setCTeacher(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Duration</label>
+                <input value={cDuration} onChange={(e) => setCDuration(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Price (INR)</label>
+                <input type="number" min={0} max={500000} disabled={cIsFree} value={cIsFree ? 0 : cPrice} onChange={(e) => setCPrice(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Thumbnail Preset</label>
+                <select value={cThumb} onChange={(e) => setCThumb(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  <option value={COURSE_MATH_SRC}>Mathematics Visual</option>
+                  <option value={COURSE_SCIENCE_SRC}>Science Lab Visual</option>
+                  <option value={COURSE_LITERATURE_SRC}>Literature & Humanities Visual</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-4 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">Description (English)</label>
+                <textarea required rows={3} value={cDesc} onChange={(e) => setCDesc(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Description (Bengali)</label>
+                <textarea rows={3} value={cDescBn} onChange={(e) => setCDescBn(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-5 text-xs">
+              <label className="inline-flex items-center gap-2"><input type="checkbox" checked={cIsFree} onChange={(e) => setCIsFree(e.target.checked)} /> Free Course</label>
+              <label className="inline-flex items-center gap-2"><input type="checkbox" checked={cIsPublished} onChange={(e) => setCIsPublished(e.target.checked)} /> Published</label>
+              <label className="inline-flex items-center gap-2"><input type="checkbox" checked={cIsPopular} onChange={(e) => setCIsPopular(e.target.checked)} /> Featured / Popular</label>
+            </div>
+
+            <div className="flex gap-3">
+              <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
+                {t(lang, 'save')}
+              </button>
+              {editingCourseId && (
+                <button type="button" onClick={resetCourseForm} className="px-5 py-2.5 rounded-xl border border-slate-300 text-xs font-semibold">
+                  {t(lang, 'cancel')}
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+
+        {/* 4. Own Video Hosting & Upload */}
+        {activeView === 'admin_video_upload' && (
+          <div className="space-y-6">
+            {courses.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
+                <p className="text-sm text-slate-600">Create a course first before uploading video lessons.</p>
+                <button
+                  onClick={() => onNavigate('admin_add_course')}
+                  className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold"
+                >
+                  + {t(lang, 'admAddCourse')}
+                </button>
+              </div>
+            ) : (
+            <form onSubmit={handleUploadVideos} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div>
+                <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admVideoUpload')}</h1>
+                <p className="text-xs text-slate-500 mt-1">
+                  Independent Private Cloud Video Hosting (MP4, MOV, WebM, MKV) — chunked upload with zero YouTube links.
+                </p>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold mb-1">Filter by Class</label>
+                  <select value={vClassFilter} onChange={(e) => setVClassFilter(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                    <option value="all">All Classes</option>
+                    {CLASS_LEVELS.map((cls) => <option key={cls} value={cls}>{cls}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Course</label>
+                  <select value={vCourseId} onChange={(e) => setVCourseId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                    {courses
+                      .filter((c) => vClassFilter === 'all' || c.classLevel === vClassFilter)
+                      .map((c) => <option key={c.id} value={c.id}>{c.classLevel} · {c.title}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Chapter</label>
+                  <select value={vChapterId} onChange={(e) => setVChapterId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                    {vChapters.length === 0 ? (
+                      <option value="">Chapter 1 (Auto-create on upload)</option>
+                    ) : (
+                      vChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)
+                    )}
+                  </select>
+                  <div className="mt-1.5 flex gap-1.5">
+                    <input
+                      type="text"
+                      value={quickChapterName}
+                      onChange={(e) => setQuickChapterName(e.target.value)}
+                      placeholder="New chapter name..."
+                      className="flex-1 px-2.5 py-1 rounded border border-slate-300 text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAddChapter(vCourseId, setVChapterId)}
+                      className="px-2.5 py-1 rounded bg-[#0A1633] text-white text-[11px] font-semibold"
+                    >
+                      + Chapter
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block font-semibold mb-1">Lesson Title (Single Upload)</label>
+                    <input value={vTitle} onChange={(e) => setVTitle(e.target.value)} placeholder="Defaults to filename on multi-upload" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">Lesson Title (Bengali - Optional)</label>
+                    <input value={vTitleBn} onChange={(e) => setVTitleBn(e.target.value)} placeholder="বাংলা শিরোনাম (ঐচ্ছিক)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 border border-dashed border-slate-300 rounded-xl p-4 bg-[#F4F6FA]">
+                <label className="cursor-pointer inline-flex items-center gap-2 text-xs font-semibold text-[#1D4ED8]">
+                  <Upload className="w-4 h-4" />
+                  <span>
+                    {replacingLessonId
+                      ? 'Choose replacement video file'
+                      : vFiles.length > 0
+                        ? `${vFiles.length} video(s) selected: ${vFiles.map((f) => f.name).join(', ')}`
+                        : 'Select Video Files (MP4, MOV, WebM, MKV) from Phone or Computer'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.3gp,.avi"
+                    multiple={!replacingLessonId}
+                    className="hidden"
+                    onChange={(e) => {
+                      setErrMsg('');
+                      setVFiles(Array.from(e.target.files || []));
+                    }}
+                  />
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={vFreePreview} onChange={(e) => setVFreePreview(e.target.checked)} />
+                  Free Preview Lesson
+                </label>
+              </div>
+
+              {uploadQueueStatus.length > 0 && (
+                <div className="space-y-2">
+                  {uploadQueueStatus.map((q, idx) => (
+                    <div key={idx} className="text-xs border border-slate-200 rounded-lg p-2.5">
+                      <div className="flex justify-between mb-1">
+                        <span className="font-semibold truncate">{q.name}</span>
+                        <span className="font-mono-num">{q.progress}% ({q.state})</span>
+                      </div>
+                      <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div className={`h-full ${q.state === 'error' ? 'bg-red-600' : 'bg-[#1D4ED8]'}`} style={{ width: `${q.progress}%` }} />
+                      </div>
+                      {q.error && <div className="text-red-600 mt-1">{q.error}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {errMsg && <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{errMsg}</div>}
+              {statusMsg && <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700">{statusMsg}</div>}
+
+              <button
+                type="submit"
+                disabled={uploadingVideos}
+                className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold disabled:opacity-60"
+              >
+                {uploadingVideos
+                  ? 'Uploading Video(s)...'
+                  : replacingLessonId
+                    ? 'Replace Video File'
+                    : 'Upload Video(s) to Private Storage'}
+              </button>
+            </form>
+            )}
+
+            {previewLessonUrl && (
+              <div className="bg-[#0A1633] rounded-xl overflow-hidden">
+                <div className="px-4 py-2 text-white text-xs flex justify-between">
+                  <span>Admin Video Preview</span>
+                  <button onClick={() => setPreviewLessonUrl('')}>Close</button>
+                </div>
+                <video src={previewLessonUrl} controls className="w-full aspect-video bg-black" />
+              </div>
+            )}
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <h2 className="text-base font-bold text-[#0A1633]">
+                  Uploaded Video Library ({lessons.filter((l) => vLibraryCourseFilter === 'all' || l.courseId === vLibraryCourseFilter).length})
+                </h2>
+                <select
+                  value={vLibraryCourseFilter}
+                  onChange={(e) => setVLibraryCourseFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-[#0A1633]"
+                >
+                  <option value="all">All Courses</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.classLevel} · {c.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="divide-y divide-slate-100 text-xs">
+                {lessons
+                  .filter((l) => vLibraryCourseFilter === 'all' || l.courseId === vLibraryCourseFilter)
+                  .map((l) => {
+                    const delKey = `lesson:${l.id}`;
+                    const isConfirming = confirmDeleteKey === delKey;
+                    const isDeleting = deletingKey === delKey;
+                    return (
+                      <div key={l.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="font-semibold text-[#0A1633]">{l.title}</div>
+                          <div className="text-slate-500">
+                            {courses.find((c) => c.id === l.courseId)?.title || l.courseId} · {l.videoFileName || 'video'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewMedia(l.videoStoragePath, l.courseId, setPreviewLessonUrl)}
+                            className="text-[#1D4ED8] font-semibold inline-flex items-center gap-1"
+                          >
+                            <Eye className="w-3.5 h-3.5" /> Preview
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReplacingLessonId(l.id)}
+                            className="text-slate-700 font-semibold inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" /> Replace
+                          </button>
+                          {isConfirming ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => handleDeleteLesson(l)}
+                                className="px-2.5 py-1 rounded-md bg-red-600 text-white font-semibold disabled:opacity-50"
+                              >
+                                {isDeleting ? 'Deleting...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeleteKey(null)}
+                                className="px-2.5 py-1 rounded-md border border-slate-300 text-slate-600 font-semibold"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteKey(delKey)}
+                              className="text-red-600 font-semibold inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 5. Live Classes */}
+        {activeView === 'admin_live_classes' && (
+          <div className="space-y-6">
+            <form onSubmit={handleCreateLiveClass} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admLiveClasses')}</h1>
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <select value={lcCourseId} onChange={(e) => setLcCourseId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  {courses.map((c) => <option key={c.id} value={c.id}>{c.classLevel} · {c.title}</option>)}
+                </select>
+                <select value={lcChapterId} onChange={(e) => setLcChapterId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  <option value="">Select Chapter...</option>
+                  {lcChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)}
+                </select>
+                <input required value={lcTitle} onChange={(e) => setLcTitle(e.target.value)} placeholder="Live Class Title" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={lcTitleBn} onChange={(e) => setLcTitleBn(e.target.value)} placeholder="শিরোনাম (বাংলা)" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={lcTeacher} onChange={(e) => setLcTeacher(e.target.value)} placeholder="Instructor Name" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input type="datetime-local" required value={lcDateTime} onChange={(e) => setLcDateTime(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
+                Schedule Live Class (LiveKit)
+              </button>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <h2 className="text-base font-bold text-[#0A1633]">Scheduled & Past Live Classes ({liveClasses.length})</h2>
+              {liveClasses.map((lc) => {
+                const delKey = `live:${lc.id}`;
+                const isConfirming = confirmDeleteKey === delKey;
+                const isDeleting = deletingKey === delKey;
+                return (
+                  <div key={lc.id} className="p-3.5 rounded-xl bg-[#F4F6FA] flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-bold text-[#0A1633]">{lc.title}</div>
+                      <div className="text-slate-500 font-mono-num">
+                        {new Date(lc.scheduledAt).toLocaleString()} · Status: {lc.status} · Recording: {lc.recordingStatus}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onEnterLiveClass(lc)}
+                        className="px-4 py-2 rounded-lg bg-[#0A1633] hover:bg-[#1D4ED8] text-white font-semibold"
+                      >
+                        Open Live Classroom & Host Controls
+                      </button>
+                      {isConfirming ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleDeleteLiveClass(lc)}
+                            className="px-3 py-2 rounded-lg bg-red-600 text-white font-semibold disabled:opacity-50"
+                          >
+                            {isDeleting ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteKey(null)}
+                            className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteKey(delKey)}
+                          className="px-3 py-2 rounded-lg border border-red-200 bg-white text-red-600 hover:bg-red-50 font-semibold inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 6. Recorded Classes (Strict real DB records) */}
+        {activeView === 'admin_recorded_classes' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'admRecordedClasses')}</h1>
+              <p className="text-xs text-slate-500 font-mono-num mt-1">
+                Database Recording Count: {recordings.length} (Always synced with actual DB records)
+              </p>
+            </div>
+
+            {recPreviewUrl && (
+              <div className="bg-[#0A1633] rounded-xl overflow-hidden">
+                <div className="px-4 py-2 text-white text-xs flex justify-between">
+                  <span>{recPreviewTitle}</span>
+                  <button onClick={() => setRecPreviewUrl('')}>Close</button>
+                </div>
+                <video src={recPreviewUrl} controls className="w-full aspect-video bg-black" />
+              </div>
+            )}
+
+            {recordings.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                No recorded classes available.
+              </div>
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                {recordings.map((rec) => {
+                  const delKey = `rec:${rec.id}`;
+                  const isConfirming = confirmDeleteKey === delKey;
+                  const isDeleting = deletingKey === delKey;
+                  return (
+                    <div key={rec.id} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="font-bold text-[#0A1633]">{rec.title}</div>
+                        <div className="text-slate-500">
+                          Course: {courses.find((c) => c.id === rec.courseId)?.title || rec.courseId} · State:{' '}
+                          <span className="font-semibold">{rec.status}</span> ·{' '}
+                          <span className="font-semibold">{rec.isPublished ? 'Published' : 'Unpublished'}</span>
+                        </div>
+                        {rec.status === 'processing' && (
+                          <div className="text-amber-700 font-medium mt-1">Recording is being processed.</div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {rec.storagePath && rec.status === 'completed' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRecPreviewTitle(rec.title);
+                              handlePreviewMedia(rec.storagePath!, rec.courseId, setRecPreviewUrl);
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 font-semibold"
+                          >
+                            Preview
+                          </button>
+                        )}
+                        {rec.status === 'completed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePublishRecording(rec)}
+                            className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold"
+                          >
+                            {rec.isPublished ? 'Unpublish' : 'Publish to Students'}
+                          </button>
+                        )}
+                        {isConfirming ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => handleDeleteRecording(rec)}
+                              className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold disabled:opacity-50"
+                            >
+                              {isDeleting ? 'Deleting...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteKey(null)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-600 font-semibold"
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKey(delKey)}
+                            className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 font-semibold inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 7. Student Management */}
+        {activeView === 'admin_students' && (
+          <div className="bg-white border border-slate-200 rounded-xl p-5">
+            <h1 className="font-display text-xl font-bold text-[#0A1633] mb-4">
+              {t(lang, 'admStudents')} ({students.length})
+            </h1>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-2.5 pr-4">Name</th>
+                    <th className="py-2.5 pr-4">Email</th>
+                    <th className="py-2.5 pr-4">Class</th>
+                    <th className="py-2.5 pr-4">Role</th>
+                    <th className="py-2.5">Verified</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {students.map((s) => (
+                    <tr key={s.uid}>
+                      <td className="py-2.5 pr-4 font-semibold">{s.displayName}</td>
+                      <td className="py-2.5 pr-4 font-mono-num">{s.email}</td>
+                      <td className="py-2.5 pr-4">{s.classLevel || '-'}</td>
+                      <td className="py-2.5 pr-4">{s.role}</td>
+                      <td className="py-2.5">{s.emailVerified ? 'Verified' : 'Pending'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* 8. Enrollment Management */}
+        {activeView === 'admin_enrollments' && (
+          <div className="space-y-6">
+            <form onSubmit={handleManualEnroll} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admEnrollments')}</h1>
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <select value={enrUserId} onChange={(e) => setEnrUserId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  <option value="">Select Student...</option>
+                  {students.map((s) => <option key={s.uid} value={s.uid}>{s.displayName} ({s.email})</option>)}
+                </select>
+                <select value={enrCourseId} onChange={(e) => setEnrCourseId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  {courses.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+                </select>
+              </div>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold">
+                Grant Course Enrollment
+              </button>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2 text-xs">
+              {enrollments.map((enr) => (
+                <div key={enr.id} className="py-2 border-b border-slate-100 flex justify-between items-center">
+                  <span>
+                    {students.find((s) => s.uid === enr.userId)?.email || enr.userId} →{' '}
+                    {courses.find((c) => c.id === enr.courseId)?.title || enr.courseId} ({enr.source})
+                  </span>
+                  <span className="font-semibold">{enr.status}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 9. Payment Management */}
+        {activeView === 'admin_payments' && (
+          <div className="bg-white border border-slate-200 rounded-xl p-5">
+            <h1 className="font-display text-xl font-bold text-[#0A1633] mb-4">{t(lang, 'admPayments')}</h1>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-2 pr-3">Student</th>
+                    <th className="py-2 pr-3">Course</th>
+                    <th className="py-2 pr-3">Method</th>
+                    <th className="py-2 pr-3">Amount</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {payments.map((p) => (
+                    <tr key={p.id}>
+                      <td className="py-2.5 pr-3">{p.userEmail || p.userId}</td>
+                      <td className="py-2.5 pr-3">{p.courseTitle || p.courseId}</td>
+                      <td className="py-2.5 pr-3 uppercase">{p.method}</td>
+                      <td className="py-2.5 pr-3 font-mono-num font-bold">₹{p.amount}</td>
+                      <td className="py-2.5 pr-3 font-semibold">{p.status}</td>
+                      <td className="py-2.5 text-right">
+                        {p.status === 'refund_requested' && (
+                          <button
+                            onClick={() => handleApproveRefund(p)}
+                            className="text-red-600 font-semibold hover:underline"
+                          >
+                            Approve Refund
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* 10. Doubt Management */}
+        {activeView === 'admin_doubts' && (
+          <div className="space-y-4">
+            <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admDoubts')}</h1>
+            {doubts.map((d) => (
+              <div key={d.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="flex justify-between items-start gap-4">
+                  <div>
+                    <div className="text-xs text-slate-500">{d.userName} · Status: {d.status}</div>
+                    <h3 className="text-sm font-bold text-[#0A1633]">{d.title}</h3>
+                    <p className="text-xs text-slate-600 mt-1">{d.questionText}</p>
+                    {d.imageUrl && (
+                      <img src={d.imageUrl} alt="Student doubt" className="mt-2 max-h-40 rounded-lg border border-slate-200 object-contain" />
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setActiveDoubt(activeDoubt?.id === d.id ? null : d)}
+                      className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
+                    >
+                      Reply
+                    </button>
+                    {d.status !== 'resolved' && (
+                      <button
+                        onClick={() => updateDoc(doc(db, 'doubts', d.id), { status: 'resolved', updatedAt: serverTimestamp() })}
+                        className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 text-xs font-semibold"
+                      >
+                        Mark Resolved
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {activeDoubt?.id === d.id && (
+                  <form onSubmit={handleReplyDoubt} className="pt-3 border-t border-slate-200 space-y-2 text-xs">
+                    {doubtReplies.map((r) => (
+                      <div key={r.id} className="p-2.5 rounded-lg bg-[#F4F6FA]">
+                        <strong>{r.userName}:</strong> {r.message}
+                      </div>
+                    ))}
+                    <textarea
+                      required
+                      rows={2}
+                      value={doubtReplyText}
+                      onChange={(e) => setDoubtReplyText(e.target.value)}
+                      placeholder="Write step-by-step solution..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                    />
+                    <div className="flex items-center justify-between">
+                      <input type="file" accept="image/*" onChange={(e) => setDoubtSolFile(e.target.files?.[0] || null)} />
+                      <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold">
+                        Send Solution
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 11. Study Materials */}
+        {activeView === 'admin_materials' && (
+          <div className="space-y-6">
+            {courses.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
+                <p className="text-sm text-slate-600">Create a course first before uploading study materials.</p>
+                <button
+                  onClick={() => onNavigate('admin_add_course')}
+                  className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold"
+                >
+                  + {t(lang, 'admAddCourse')}
+                </button>
+              </div>
+            ) : (
+            <form onSubmit={handleUploadMaterial} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-xs">
+              <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admMaterials')}</h1>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <select value={mCourseId} onChange={(e) => setMCourseId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  {courses.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+                </select>
+                <select value={mChapterId} onChange={(e) => setMChapterId(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  {mChapters.length === 0 ? (
+                    <option value="">Chapter 1 (Auto-create on upload)</option>
+                  ) : (
+                    mChapters.map((ch) => <option key={ch.id} value={ch.id}>{ch.title}</option>)
+                  )}
+                </select>
+                <input required value={mTitle} onChange={(e) => setMTitle(e.target.value)} placeholder="Material Title (English)" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={mTitleBn} onChange={(e) => setMTitleBn(e.target.value)} placeholder="ম্যাটেরিয়ালের নাম (বাংলা)" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <select value={mType} onChange={(e) => setMType(e.target.value as MaterialType)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white sm:col-span-2">
+                  <option value="pdf_note">PDF Note</option>
+                  <option value="chapter_note">Chapter Note</option>
+                  <option value="practice_sheet">Practice Sheet</option>
+                  <option value="worksheet">Worksheet</option>
+                  <option value="image_resource">Image Resource</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-dashed border-slate-300 rounded-xl p-4 bg-[#F4F6FA]">
+                <label className="cursor-pointer inline-flex items-center gap-2 font-semibold text-[#1D4ED8]">
+                  <Upload className="w-4 h-4" />
+                  <span>{mFile ? mFile.name : 'Choose PDF, Doc, or Image File'}</span>
+                  <input
+                    type="file"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,.txt,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      setErrMsg('');
+                      setMFile(e.target.files?.[0] || null);
+                    }}
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={mIsFree} onChange={(e) => setMIsFree(e.target.checked)} /> Free Access
+                </label>
+              </div>
+
+              {uploadingMaterial && (
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono-num">
+                    <span>Uploading...</span>
+                    <span>{mUploadProgress}%</span>
+                  </div>
+                  <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div className="h-full bg-[#1D4ED8]" style={{ width: `${mUploadProgress}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {errMsg && <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{errMsg}</div>}
+              {statusMsg && <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700">{statusMsg}</div>}
+
+              <button
+                type="submit"
+                disabled={uploadingMaterial}
+                className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold disabled:opacity-60"
+              >
+                {uploadingMaterial ? 'Uploading...' : 'Upload Study Material'}
+              </button>
+            </form>
+            )}
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 divide-y divide-slate-100 text-xs">
+              {materials.map((m) => (
+                <div key={m.id} className="py-2.5 flex justify-between items-center">
+                  <span>{m.title} ({m.fileName})</span>
+                  <button
+                    onClick={() => deleteDoc(doc(db, 'study_materials', m.id))}
+                    className="text-red-600 font-semibold"
+                  >
+                    Delete
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 12. Support Tickets */}
+        {activeView === 'admin_support' && (
+          <div className="space-y-4">
+            <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admSupport')}</h1>
+            {tickets.map((tk) => (
+              <div key={tk.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
+                <div className="flex justify-between items-start gap-4">
+                  <div>
+                    <div className="font-semibold text-[#1D4ED8]">{tk.category} · {tk.userEmail}</div>
+                    <h3 className="text-sm font-bold text-[#0A1633]">{tk.subject}</h3>
+                    <p className="text-slate-600 mt-1">{tk.description}</p>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setActiveTicket(activeTicket?.id === tk.id ? null : tk)}
+                      className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold"
+                    >
+                      View Thread
+                    </button>
+                    <button
+                      onClick={() =>
+                        updateDoc(doc(db, 'support_tickets', tk.id), {
+                          status: tk.status === 'closed' ? 'open' : 'closed',
+                          updatedAt: serverTimestamp(),
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 font-semibold"
+                    >
+                      {tk.status === 'closed' ? 'Reopen Ticket' : 'Close Ticket'}
+                    </button>
+                  </div>
+                </div>
+                {activeTicket?.id === tk.id && (
+                  <form onSubmit={handleReplyTicket} className="pt-3 border-t border-slate-200 space-y-2">
+                    {ticketMsgs.map((m) => (
+                      <div key={m.id} className="p-2 rounded bg-[#F4F6FA]">
+                        <strong>{m.userName}:</strong> {m.message}
+                      </div>
+                    ))}
+                    <div className="flex gap-2">
+                      <input
+                        value={ticketReplyText}
+                        onChange={(e) => setTicketReplyText(e.target.value)}
+                        placeholder="Reply to student..."
+                        className="flex-1 px-3 py-2 rounded-lg border border-slate-300"
+                      />
+                      <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold">
+                        Send
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 13. Notifications */}
+        {activeView === 'admin_notifications' && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await notifyAll(nType, nTitle, nTitleBn || nTitle, nMessage, nMessageBn || nMessage, 'dashboard');
+              setNTitle('');
+              setNTitleBn('');
+              setNMessage('');
+              setNMessageBn('');
+              setStatusMsg('Notification broadcast sent.');
+            }}
+            className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-xs"
+          >
+            <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admNotifications')}</h1>
+            <select value={nType} onChange={(e) => setNType(e.target.value as AppNotification['type'])} className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+              <option value="announcement">Important Announcement</option>
+              <option value="new_course">New Course</option>
+              <option value="new_video">New Video</option>
+              <option value="upcoming_live">Upcoming Live Class</option>
+              <option value="live_started">Live Class Started</option>
+              <option value="recording_published">Live Recording Published</option>
+            </select>
+            <input required value={nTitle} onChange={(e) => setNTitle(e.target.value)} placeholder="Title (English)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+            <input value={nTitleBn} onChange={(e) => setNTitleBn(e.target.value)} placeholder="শিরোনাম (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+            <textarea required rows={3} value={nMessage} onChange={(e) => setNMessage(e.target.value)} placeholder="Message (English)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+            <textarea rows={3} value={nMessageBn} onChange={(e) => setNMessageBn(e.target.value)} placeholder="বার্তা (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+            <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
+              Send Broadcast Notification
+            </button>
+          </form>
+        )}
+
+        {/* 14. Announcements */}
+        {activeView === 'admin_announcements' && (
+          <div className="space-y-6">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const id = `ann_${Date.now()}`;
+                await setDoc(doc(db, 'announcements', id), {
+                  id,
+                  title: aTitle.trim(),
+                  titleBn: (aTitleBn || aTitle).trim(),
+                  body: aBody.trim(),
+                  bodyBn: (aBodyBn || aBody).trim(),
+                  isPinned: aPinned,
+                  isPublished: true,
+                  createdBy: user.uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+                setATitle('');
+                setATitleBn('');
+                setABody('');
+                setABodyBn('');
+                setStatusMsg('Announcement published.');
+              }}
+              className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 text-xs"
+            >
+              <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admAnnouncements')}</h1>
+              <input required value={aTitle} onChange={(e) => setATitle(e.target.value)} placeholder="Announcement Title" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <input value={aTitleBn} onChange={(e) => setATitleBn(e.target.value)} placeholder="ঘোষণার শিরোনাম (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <textarea required rows={3} value={aBody} onChange={(e) => setABody(e.target.value)} placeholder="Announcement Body" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <textarea rows={3} value={aBodyBn} onChange={(e) => setABodyBn(e.target.value)} placeholder="ঘোষণার বিস্তারিত (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <label className="inline-flex items-center gap-2"><input type="checkbox" checked={aPinned} onChange={(e) => setAPinned(e.target.checked)} /> Pin on Homepage</label>
+              <div>
+                <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
+                  Publish Announcement
+                </button>
+              </div>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 divide-y divide-slate-100 text-xs">
+              {announcements.map((a) => (
+                <div key={a.id} className="py-3 flex justify-between items-center">
+                  <div>
+                    <div className="font-bold text-[#0A1633]">{a.title}</div>
+                    <div className="text-slate-500">{a.body}</div>
+                  </div>
+                  <button onClick={() => deleteDoc(doc(db, 'announcements', a.id))} className="text-red-600 font-semibold">
+                    Delete
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 15. Website Settings & Brand / Android Assets */}
+        {activeView === 'admin_settings' && (
+          <div className="space-y-6">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await setDoc(doc(db, 'settings', 'main'), {
+                  id: 'main',
+                  siteName: sSiteName,
+                  tagline: sTagline,
+                  taglineBn: sTaglineBn,
+                  supportEmail: sEmail,
+                  supportPhone: sPhone,
+                  officeAddress: sAddress,
+                  defaultLanguage: sDefaultLang,
+                  updatedAt: serverTimestamp(),
+                });
+                setStatusMsg('Website settings saved.');
+              }}
+              className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-xs"
+            >
+              <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admSettings')}</h1>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input value={sSiteName} onChange={(e) => setSSiteName(e.target.value)} placeholder="Site Name" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <select value={sDefaultLang} onChange={(e) => setSDefaultLang(e.target.value as Language)} className="px-3 py-2 rounded-lg border border-slate-300 bg-white">
+                  <option value="bn">Default: Bengali (বাংলা)</option>
+                  <option value="en">Default: English</option>
+                </select>
+                <input value={sTagline} onChange={(e) => setSTagline(e.target.value)} placeholder="Tagline (English)" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={sTaglineBn} onChange={(e) => setSTaglineBn(e.target.value)} placeholder="Tagline (Bengali)" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={sEmail} onChange={(e) => setSEmail(e.target.value)} placeholder="Support Email" className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input value={sPhone} onChange={(e) => setSPhone(e.target.value)} placeholder="Support Phone" className="px-3 py-2 rounded-lg border border-slate-300" />
+              </div>
+              <input value={sAddress} onChange={(e) => setSAddress(e.target.value)} placeholder="Office Address" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
+              <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
+                Save Settings
+              </button>
+            </form>
+
+            {/* Brand Kit: App Logo, Android App Icon & Splash Screen */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-6">
+              <h2 className="text-base font-bold text-[#0A1633] mb-4">
+                NEXT STEP Brand Identity & Android Capacitor Assets
+              </h2>
+              <div className="grid sm:grid-cols-2 gap-6 items-center">
+                <div className="flex items-center gap-4">
+                  <img src={APP_LOGO_SRC} alt="Android App Icon" className="w-20 h-20 rounded-2xl border border-slate-200 object-cover" />
+                  <div className="text-xs space-y-1">
+                    <div className="font-bold text-[#0A1633]">Android App Icon & Website Logo</div>
+                    <div className="text-slate-500">App ID: com.nextstep.edu</div>
+                    <div className="text-slate-500">Protected Screen: FLAG_SECURE</div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-4">
+                  <img src={SPLASH_BANNER_SRC} alt="Android Splash Screen" className="w-16 h-28 rounded-xl border border-slate-200 object-cover" />
+                  <div className="text-xs space-y-1">
+                    <div className="font-bold text-[#0A1633]">Android Splash Screen</div>
+                    <div className="text-slate-500">Configured in capacitor.config.ts</div>
+                    <div className="text-slate-500">Theme: #0A1633 Dark Navy</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 16. Admin Profile */}
+        {activeView === 'admin_profile' && (
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <h1 className="font-display text-xl font-bold text-[#0A1633] flex items-center gap-2">
+              <ShieldCheck className="w-6 h-6 text-[#1D4ED8]" />
+              {t(lang, 'admProfile')}
+            </h1>
+            <div className="grid sm:grid-cols-2 gap-4 text-xs">
+              <div className="p-4 rounded-xl bg-[#F4F6FA]">
+                <div className="text-slate-500">Verified Admin Account</div>
+                <div className="font-bold text-sm text-[#0A1633] mt-0.5">{user.email}</div>
+              </div>
+              <div className="p-4 rounded-xl bg-[#F4F6FA]">
+                <div className="text-slate-500">Privilege Enforcement</div>
+                <div className="font-bold text-sm text-emerald-700 mt-0.5">
+                  Server ID Token + Firestore Rule Verified
+                </div>
+              </div>
+            </div>
+            <p className="text-xs text-slate-600">
+              Admin privileges are bound exclusively to the verified Google account <strong>{ADMIN_EMAIL}</strong>. Public admin registration is disabled, and all API mutations verify the Firebase ID Token on the server.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
