@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   BellRing,
@@ -13,6 +13,7 @@ import {
   Video,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
+import { formatSafeDateTime, sortLiveClasses } from '../utils/liveClassUtils';
 import {
   ADMIN_EMAIL,
   CLASS_LEVELS,
@@ -32,6 +33,7 @@ interface HomePageProps {
   onToggleLang: (lang: Language) => void;
   user: UserProfile | null;
   authReady: boolean;
+  catalogLoading?: boolean;
   courses: Course[];
   lessons: Lesson[];
   liveClasses: LiveClass[];
@@ -40,6 +42,7 @@ interface HomePageProps {
   settings: WebsiteSettings | null;
   onOpenAuth: (mode: 'login' | 'signup') => void;
   onSelectCourse: (course: Course) => void;
+  onJoinLiveClass: (liveClass: LiveClass) => void;
   onNavigate: (view: 'dashboard' | 'all_courses' | 'free_classes' | 'live_classes' | 'support' | 'admin_dashboard') => void;
 }
 
@@ -48,6 +51,7 @@ export function HomePage({
   onToggleLang,
   user,
   authReady,
+  catalogLoading = false,
   courses,
   lessons,
   liveClasses,
@@ -56,27 +60,37 @@ export function HomePage({
   settings,
   onOpenAuth,
   onSelectCourse,
+  onJoinLiveClass,
   onNavigate,
 }: HomePageProps) {
   const [selectedClass, setSelectedClass] = useState<'all' | string>('all');
 
-  const publishedCourses = courses.filter((c) => c.isPublished);
-  const filteredCourses =
-    selectedClass === 'all'
-      ? publishedCourses
-      : publishedCourses.filter((c) => c.classLevel === selectedClass);
+  const publishedCourses = useMemo(() => courses.filter((c) => c.isPublished), [courses]);
+  const filteredCourses = useMemo(
+    () =>
+      selectedClass === 'all'
+        ? publishedCourses
+        : publishedCourses.filter((c) => c.classLevel === selectedClass),
+    [publishedCourses, selectedClass],
+  );
 
-  const popularCourses = publishedCourses.filter((c) => c.isPopular).slice(0, 6);
-  const displayPopular = popularCourses.length > 0 ? popularCourses : publishedCourses.slice(0, 6);
-  const freeCourses = publishedCourses.filter((c) => c.isFree);
-  const upcomingLive = liveClasses.filter((lc) => lc.status === 'scheduled' || lc.status === 'live');
-  const latestLessons = [...lessons].slice(0, 4);
+  const displayPopular = useMemo(() => {
+    const popularCourses = publishedCourses.filter((c) => c.isPopular).slice(0, 6);
+    return popularCourses.length > 0 ? popularCourses : publishedCourses.slice(0, 6);
+  }, [publishedCourses]);
+
+  const freeCourses = useMemo(() => publishedCourses.filter((c) => c.isFree), [publishedCourses]);
+  const upcomingLive = useMemo(
+    () => sortLiveClasses(liveClasses.filter((lc) => lc.status === 'scheduled' || lc.status === 'live')),
+    [liveClasses],
+  );
+  const latestLessons = useMemo(() => [...lessons].slice(0, 4), [lessons]);
 
   return (
-    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633]">
+    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] overflow-x-clip">
       {/* 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
           <a href="#top" className="shrink-0">
             <BrandLogo size="md" />
           </a>
@@ -108,9 +122,9 @@ export function HomePage({
             </a>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             {!authReady ? (
-              <div className="px-4 py-2 rounded-lg bg-slate-100 text-slate-500 text-xs font-semibold">
+              <div className="px-3 sm:px-4 py-2 rounded-lg bg-slate-100 text-slate-500 text-xs font-semibold">
                 {t(lang, 'loading')}
               </div>
             ) : user ? (
@@ -119,8 +133,9 @@ export function HomePage({
                   user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
                 return (
                   <button
+                    type="button"
                     onClick={() => onNavigate(isVerifiedAdmin ? 'admin_dashboard' : 'dashboard')}
-                    className="px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+                    className="px-3 sm:px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
                   >
                     {isVerifiedAdmin ? t(lang, 'adminPanel') : t(lang, 'dashboard')}
                   </button>
@@ -128,21 +143,38 @@ export function HomePage({
               })()
             ) : (
               <button
+                type="button"
                 onClick={() => onOpenAuth('login')}
-                className="px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+                className="px-3 sm:px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
               >
                 {t(lang, 'login')} / {t(lang, 'signup')}
               </button>
             )}
           </div>
         </div>
+
+        {/* Mobile Quick Section Nav Bar */}
+        <nav className="md:hidden border-t border-slate-100 px-3 py-2 flex items-center gap-4 overflow-x-auto text-xs font-semibold text-slate-600">
+          <a href="#explore-courses" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
+            {t(lang, 'exploreCourses')}
+          </a>
+          <a href="#free-classes" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
+            {t(lang, 'navFreeClasses')}
+          </a>
+          <a href="#upcoming-live" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
+            {t(lang, 'navLiveClasses')}
+          </a>
+          <a href="#contact" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
+            {t(lang, 'navSupport')}
+          </a>
+        </nav>
       </header>
 
       {/* Hero Banner */}
       <section id="top" className="bg-[#0A1633] text-white border-b border-[#122452]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 lg:py-16">
-          <div className="flex items-center justify-between gap-4 mb-8 pb-4 border-b border-white/10">
-            <p className="text-sm text-blue-200 font-medium">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 sm:py-12 lg:py-16">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-8 pb-4 border-b border-white/10">
+            <p className="text-xs sm:text-sm text-blue-200 font-medium">
               {settings?.taglineBn && lang === 'bn'
                 ? settings.taglineBn
                 : settings?.tagline || t(lang, 'tagline')}
@@ -202,26 +234,26 @@ export function HomePage({
                 )}
               </div>
 
-              <div className="grid grid-cols-3 gap-6 mt-10 pt-8 border-t border-white/15">
+              <div className="grid grid-cols-3 gap-3 sm:gap-6 mt-10 pt-8 border-t border-white/15">
                 <div>
-                  <div className="text-2xl font-bold font-mono-num text-white">
+                  <div className="text-lg sm:text-2xl font-bold font-mono-num text-white">
                     {publishedCourses.length}
                   </div>
-                  <div className="text-xs text-slate-300 mt-0.5">
+                  <div className="text-[11px] sm:text-xs text-slate-300 mt-0.5">
                     {lang === 'bn' ? 'সক্রিয় কোর্স' : 'Published Courses'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-2xl font-bold font-mono-num text-white">
+                  <div className="text-lg sm:text-2xl font-bold font-mono-num text-white">
                     {upcomingLive.length}
                   </div>
-                  <div className="text-xs text-slate-300 mt-0.5">
+                  <div className="text-[11px] sm:text-xs text-slate-300 mt-0.5">
                     {lang === 'bn' ? 'লাইভ সেশন' : 'Scheduled Live'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-2xl font-bold font-mono-num text-white">Class 5–12</div>
-                  <div className="text-xs text-slate-300 mt-0.5">
+                  <div className="text-lg sm:text-2xl font-bold font-mono-num text-white">Class 5–12</div>
+                  <div className="text-[11px] sm:text-xs text-slate-300 mt-0.5">
                     {lang === 'bn' ? 'বাংলা ও ইংরেজি মাধ্যম' : 'Bilingual Curriculum'}
                   </div>
                 </div>
@@ -252,7 +284,7 @@ export function HomePage({
       </section>
 
       {/* Explore Courses by Class 5-12 */}
-      <section id="explore-courses" className="max-w-7xl mx-auto px-4 sm:px-6 py-14">
+      <section id="explore-courses" className="scroll-mt-24 max-w-7xl mx-auto px-4 sm:px-6 py-14">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
           <div>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#0A1633]">
@@ -299,7 +331,11 @@ export function HomePage({
           ))}
         </div>
 
-        {filteredCourses.length === 0 ? (
+        {catalogLoading && filteredCourses.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+            {t(lang, 'loading')}
+          </div>
+        ) : filteredCourses.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
             {t(lang, 'noCoursesFound')}
           </div>
@@ -319,7 +355,7 @@ export function HomePage({
       </section>
 
       {/* Popular Courses & Free Classes Split */}
-      <section id="free-classes" className="bg-white border-y border-slate-200 py-14">
+      <section id="free-classes" className="scroll-mt-24 bg-white border-y border-slate-200 py-14">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-14">
           <div>
             <div className="flex items-center justify-between mb-6">
@@ -381,7 +417,7 @@ export function HomePage({
       </section>
 
       {/* Latest Classes & Upcoming Live Classes */}
-      <section id="upcoming-live" className="max-w-7xl mx-auto px-4 sm:px-6 py-14">
+      <section id="upcoming-live" className="scroll-mt-24 max-w-7xl mx-auto px-4 sm:px-6 py-14">
         <div className="grid lg:grid-cols-2 gap-8">
           {/* Latest Video Classes */}
           <div className="bg-white border border-slate-200 rounded-xl p-6">
@@ -438,35 +474,45 @@ export function HomePage({
                 {t(lang, 'navLiveClasses')}
               </button>
             </div>
-            {upcomingLive.length === 0 ? (
+            {catalogLoading && upcomingLive.length === 0 ? (
+              <p className="text-sm text-slate-500 py-6">{t(lang, 'loading')}</p>
+            ) : upcomingLive.length === 0 ? (
               <p className="text-sm text-slate-500 py-6">
                 {lang === 'bn' ? 'এই মুহূর্তে কোনো নির্ধারিত লাইভ ক্লাস নেই।' : 'No upcoming live classes scheduled.'}
               </p>
             ) : (
               <div className="divide-y divide-slate-100">
-                {upcomingLive.slice(0, 4).map((lc) => (
-                  <div key={lc.id} className="py-3.5 flex items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-[#0A1633] truncate">
-                        {lang === 'bn' && lc.titleBn ? lc.titleBn : lc.title}
+                {upcomingLive.slice(0, 4).map((lc) => {
+                  const courseTitle = courses.find((c) => c.id === lc.courseId)?.title;
+                  return (
+                    <div key={lc.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-[#0A1633] truncate">
+                          {lang === 'bn' && lc.titleBn ? lc.titleBn : lc.title}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          {courseTitle && <span className="truncate max-w-[160px] text-[#1D4ED8] font-medium">{courseTitle}</span>}
+                          <span className="inline-flex items-center gap-1">
+                            <Calendar className="w-3.5 h-3.5 shrink-0" />
+                            <span className="font-mono-num">{formatSafeDateTime(lc.scheduledAt, lang)}</span>
+                          </span>
+                          <span className={lc.status === 'live' ? 'text-red-600 font-bold' : 'text-slate-600 font-medium'}>
+                            {lc.status === 'live' ? '● LIVE NOW' : lang === 'bn' ? 'নির্ধারিত' : 'Scheduled'}
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
-                        <Calendar className="w-3.5 h-3.5" />
-                        <span className="font-mono-num">{new Date(lc.scheduledAt).toLocaleString()}</span>
-                        <span>·</span>
-                        <span className={lc.status === 'live' ? 'text-red-600 font-semibold' : 'text-slate-600'}>
-                          {lc.status === 'live' ? 'LIVE NOW' : 'Scheduled'}
-                        </span>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onJoinLiveClass(lc)}
+                        className={`px-3.5 py-2 rounded-lg text-white text-xs font-semibold transition-colors shrink-0 w-full sm:w-auto ${
+                          lc.status === 'live' ? 'bg-red-600 hover:bg-red-700' : 'bg-[#0A1633] hover:bg-[#1D4ED8]'
+                        }`}
+                      >
+                        {t(lang, 'joinLive')}
+                      </button>
                     </div>
-                    <button
-                      onClick={() => (user ? onNavigate('live_classes') : onOpenAuth('login'))}
-                      className="px-3 py-1.5 rounded-lg bg-[#0A1633] text-white text-xs font-semibold hover:bg-[#1D4ED8] transition-colors shrink-0"
-                    >
-                      {t(lang, 'joinLive')}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -504,7 +550,7 @@ export function HomePage({
       )}
 
       {/* Contact Information & Footer */}
-      <footer id="contact" className="bg-[#0A1633] text-slate-300">
+      <footer id="contact" className="scroll-mt-24 bg-[#0A1633] text-slate-300">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 grid md:grid-cols-3 gap-8">
           <div>
             <BrandLogo dark size="md" />

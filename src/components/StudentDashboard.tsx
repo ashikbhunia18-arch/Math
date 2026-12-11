@@ -1,10 +1,9 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   Bell,
   BookOpen,
   Calendar,
-  CheckCircle2,
   CreditCard,
   FileText,
   HelpCircle,
@@ -14,6 +13,7 @@ import {
 } from 'lucide-react';
 import { db } from '../firebase/client';
 import { t } from '../i18n/translations';
+import { formatSafeDateTime, sortLiveClasses } from '../utils/liveClassUtils';
 import {
   type AppNotification,
   type AppView,
@@ -46,6 +46,7 @@ interface StudentDashboardProps {
   payments: PaymentRecord[];
   mode: 'dashboard' | 'my_courses';
   onSelectCourse: (course: Course) => void;
+  onJoinLiveClass: (liveClass: LiveClass) => void;
   onNavigate: (view: AppView) => void;
 }
 
@@ -64,6 +65,7 @@ export function StudentDashboard({
   payments,
   mode,
   onSelectCourse,
+  onJoinLiveClass,
   onNavigate,
 }: StudentDashboardProps) {
   const [refundMsg, setRefundMsg] = useState('');
@@ -144,11 +146,26 @@ export function StudentDashboard({
     }
   };
 
-  const publishedRecordings = recordings.filter((r) => r.isPublished);
-  const upcomingLives = liveClasses.filter((lc) => lc.status === 'live' || lc.status === 'scheduled');
-  const myPayments = payments.filter((p) => p.userId === user.uid);
-  const myDoubts = doubts.filter((d) => d.userId === user.uid);
-  const myNotifications = notifications.filter((n) => n.userId === user.uid || n.userId === 'all');
+  const publishedRecordings = useMemo(
+    () => recordings.filter((r) => r.isPublished),
+    [recordings],
+  );
+  const upcomingLives = useMemo(
+    () => sortLiveClasses(liveClasses.filter((lc) => lc.status === 'live' || lc.status === 'scheduled')),
+    [liveClasses],
+  );
+  const myPayments = useMemo(
+    () => payments.filter((p) => p.userId === user.uid),
+    [payments, user.uid],
+  );
+  const myDoubts = useMemo(
+    () => doubts.filter((d) => d.userId === user.uid),
+    [doubts, user.uid],
+  );
+  const myNotifications = useMemo(
+    () => notifications.filter((n) => n.userId === user.uid || n.userId === 'all'),
+    [notifications, user.uid],
+  );
 
   if (mode === 'my_courses') {
     const purchased = enrolledCourses.filter((i) => i.enrollment.source === 'razorpay' || !(i.course.isFree || i.course.price === 0));
@@ -356,12 +373,12 @@ export function StudentDashboard({
   return (
     <div className="space-y-8">
       {/* Welcome Banner */}
-      <div className="bg-[#0A1633] text-white rounded-2xl p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
-        <div>
-          <p className="text-xs text-blue-300 font-medium mb-1">
+      <div className="bg-[#0A1633] text-white rounded-2xl p-5 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
+        <div className="min-w-0">
+          <p className="text-xs text-blue-300 font-medium mb-1 break-all sm:break-normal">
             {user.classLevel || 'Student'} · {user.email}
           </p>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold">
+          <h1 className="font-display text-xl sm:text-3xl font-bold break-words">
             {t(lang, 'welcomeBack')}, {user.displayName}
           </h1>
           <p className="text-sm text-slate-300 mt-1">
@@ -371,18 +388,18 @@ export function StudentDashboard({
           </p>
         </div>
 
-        <div className="grid grid-cols-3 gap-4 shrink-0">
-          <div className="bg-white/10 rounded-xl px-4 py-3 text-center">
-            <div className="text-xl font-bold font-mono-num">{enrolledCourses.length}</div>
-            <div className="text-[11px] text-blue-200">{t(lang, 'navMyCourses')}</div>
+        <div className="grid grid-cols-3 gap-2 sm:gap-4 shrink-0">
+          <div className="bg-white/10 rounded-xl px-2.5 sm:px-4 py-2.5 sm:py-3 text-center">
+            <div className="text-lg sm:text-xl font-bold font-mono-num">{enrolledCourses.length}</div>
+            <div className="text-[10px] sm:text-[11px] text-blue-200 truncate">{t(lang, 'navMyCourses')}</div>
           </div>
-          <div className="bg-white/10 rounded-xl px-4 py-3 text-center">
-            <div className="text-xl font-bold font-mono-num">{upcomingLives.length}</div>
-            <div className="text-[11px] text-blue-200">{t(lang, 'navLiveClasses')}</div>
+          <div className="bg-white/10 rounded-xl px-2.5 sm:px-4 py-2.5 sm:py-3 text-center">
+            <div className="text-lg sm:text-xl font-bold font-mono-num">{upcomingLives.length}</div>
+            <div className="text-[10px] sm:text-[11px] text-blue-200 truncate">{t(lang, 'navLiveClasses')}</div>
           </div>
-          <div className="bg-white/10 rounded-xl px-4 py-3 text-center">
-            <div className="text-xl font-bold font-mono-num">{myDoubts.length}</div>
-            <div className="text-[11px] text-blue-200">{t(lang, 'navDoubts')}</div>
+          <div className="bg-white/10 rounded-xl px-2.5 sm:px-4 py-2.5 sm:py-3 text-center">
+            <div className="text-lg sm:text-xl font-bold font-mono-num">{myDoubts.length}</div>
+            <div className="text-[10px] sm:text-[11px] text-blue-200 truncate">{t(lang, 'navDoubts')}</div>
           </div>
         </div>
       </div>
@@ -453,17 +470,25 @@ export function StudentDashboard({
           ) : (
             <div className="space-y-3">
               {upcomingLives.slice(0, 3).map((lc) => (
-                <div key={lc.id} className="p-3 rounded-lg bg-[#F4F6FA] flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[#0A1633] truncate">{lc.title}</div>
-                    <div className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5">
-                      <Calendar className="w-3.5 h-3.5" />
-                      <span className="font-mono-num">{new Date(lc.scheduledAt).toLocaleString()}</span>
+                <div key={lc.id} className="p-3 rounded-lg bg-[#F4F6FA] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-[#0A1633] truncate">
+                      {lang === 'bn' && lc.titleBn ? lc.titleBn : lc.title}
+                    </div>
+                    <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                      <Calendar className="w-3.5 h-3.5 shrink-0" />
+                      <span className="font-mono-num">{formatSafeDateTime(lc.scheduledAt, lang)}</span>
+                      {lc.status === 'live' && (
+                        <span className="text-red-600 font-bold">· LIVE NOW</span>
+                      )}
                     </div>
                   </div>
                   <button
-                    onClick={() => onNavigate('live_classes')}
-                    className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold shrink-0"
+                    type="button"
+                    onClick={() => onJoinLiveClass(lc)}
+                    className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold shrink-0 w-full sm:w-auto ${
+                      lc.status === 'live' ? 'bg-red-600 hover:bg-red-700' : 'bg-[#1D4ED8] hover:bg-[#1E40AF]'
+                    }`}
                   >
                     {t(lang, 'joinLive')}
                   </button>
@@ -479,7 +504,7 @@ export function StudentDashboard({
               <Video className="w-4 h-4 text-[#1D4ED8]" />
               {t(lang, 'navRecordedClasses')}
             </h3>
-            <button onClick={() => onNavigate('recorded_classes')} className="text-xs font-semibold text-[#1D4ED8]">
+            <button type="button" onClick={() => onNavigate('recorded_classes')} className="text-xs font-semibold text-[#1D4ED8]">
               {lang === 'bn' ? 'সব দেখুন' : 'View All'}
             </button>
           </div>
@@ -488,9 +513,12 @@ export function StudentDashboard({
           ) : (
             <div className="space-y-2.5">
               {publishedRecordings.slice(0, 3).map((rec) => (
-                <div key={rec.id} className="p-3 rounded-lg bg-[#F4F6FA] flex items-center justify-between">
-                  <span className="text-sm font-semibold text-[#0A1633] truncate">{rec.title}</span>
+                <div key={rec.id} className="p-3 rounded-lg bg-[#F4F6FA] flex items-center justify-between gap-3">
+                  <span className="text-sm font-semibold text-[#0A1633] truncate min-w-0">
+                    {lang === 'bn' && rec.titleBn ? rec.titleBn : rec.title}
+                  </span>
                   <button
+                    type="button"
                     onClick={() => onNavigate('recorded_classes')}
                     className="text-xs font-semibold text-[#1D4ED8] shrink-0"
                   >

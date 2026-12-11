@@ -570,9 +570,9 @@ export function CourseDetailView({
                         return (
                           <div
                             key={lesson.id}
-                            className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 transition-colors"
+                            className="px-4 sm:px-5 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
                           >
-                            <div className="flex items-center gap-3 min-w-0">
+                            <div className="flex items-center gap-3 min-w-0 flex-1">
                               <div
                                 className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                                   prog?.completed
@@ -590,7 +590,7 @@ export function CourseDetailView({
                                   <Lock className="w-4 h-4" />
                                 )}
                               </div>
-                              <div className="min-w-0">
+                              <div className="min-w-0 flex-1">
                                 <div className="text-sm font-semibold text-[#0A1633] truncate">
                                   {lang === 'bn' && lesson.titleBn ? lesson.titleBn : lesson.title}
                                 </div>
@@ -612,6 +612,7 @@ export function CourseDetailView({
 
                             <div className="flex items-center gap-2 shrink-0">
                               <button
+                                type="button"
                                 onClick={() => requestVideoStream(lesson)}
                                 className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition-colors ${
                                   unlocked
@@ -637,9 +638,9 @@ export function CourseDetailView({
                         return (
                           <div
                             key={rec.id}
-                            className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 transition-colors"
+                            className="px-4 sm:px-5 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
                           >
-                            <div className="flex items-center gap-3 min-w-0">
+                            <div className="flex items-center gap-3 min-w-0 flex-1">
                               <div
                                 className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                                   unlocked
@@ -649,7 +650,7 @@ export function CourseDetailView({
                               >
                                 {unlocked ? <Video className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
                               </div>
-                              <div className="min-w-0">
+                              <div className="min-w-0 flex-1">
                                 <div className="text-sm font-semibold text-[#0A1633] truncate">
                                   {lang === 'bn' && rec.titleBn ? rec.titleBn : rec.title}
                                 </div>
@@ -659,6 +660,7 @@ export function CourseDetailView({
                               </div>
                             </div>
                             <button
+                              type="button"
                               onClick={() => requestRecordingStream(rec)}
                               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition-colors ${
                                 unlocked

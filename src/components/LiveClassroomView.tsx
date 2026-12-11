@@ -41,7 +41,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db } from '../firebase/client';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -293,7 +293,14 @@ export function LiveClassroomView({
           setLiveState(snap.data() as LiveClass);
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, `live_classes/${liveClass.id}`),
+      (err) => {
+        console.warn('[LiveClassroom] live_classes listener error:', err);
+        setErrorMsg(
+          lang === 'bn'
+            ? 'লাইভ ক্লাসের তথ্য লোড করা যায়নি। পুনরায় সংযোগ করার চেষ্টা করুন।'
+            : 'Failed to sync live class state. Please check your connection.',
+        );
+      },
     );
     return unsub;
   }, [liveClass.id]);
@@ -326,7 +333,14 @@ export function LiveClassroomView({
             .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'live_chat'),
+      (err) => {
+        console.warn('[LiveClassroom] live_chat listener error:', err);
+        setErrorMsg(
+          lang === 'bn'
+            ? 'লাইভ চ্যাট লোড করতে সমস্যা হচ্ছে।'
+            : 'Unable to sync live chat messages right now.',
+        );
+      },
     );
     return unsub;
   }, [liveClass.id, canAccess]);
@@ -1730,8 +1744,13 @@ export function LiveClassroomView({
       setChatText('');
       setIsQuestion(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-      handleFirestoreError(err, OperationType.CREATE, `live_chat/${msgId}`);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : lang === 'bn'
+            ? 'চ্যাট বার্তা পাঠানো যায়নি।'
+            : 'Failed to send chat message.',
+      );
     }
   };
 

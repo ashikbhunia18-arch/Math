@@ -10,7 +10,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { ImagePlus, LifeBuoy, Send } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db } from '../firebase/client';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
@@ -39,6 +39,7 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
   const [messages, setMessages] = useState<SupportMessage[]>([]);
   const [replyText, setReplyText] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
 
   const toMillis = (ts: unknown): number => {
     if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
@@ -66,7 +67,14 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
             .map((d) => d.data() as SupportMessage)
             .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
         ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'support_messages'),
+      (err) => {
+        console.warn('[SupportView] messages listener failed:', err);
+        setErrorMsg(
+          lang === 'bn'
+            ? 'সাপোর্ট মেসেজ লোড করা যায়নি। পুনরায় চেষ্টা করুন।'
+            : 'Unable to load support messages right now.',
+        );
+      },
     );
     return unsub;
   }, [selectedTicket, user.uid]);
@@ -117,8 +125,10 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
 
   const handleReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedTicket || !replyText.trim() || selectedTicket.status === 'closed') return;
+    if (!selectedTicket || !replyText.trim() || selectedTicket.status === 'closed' || sendingReply) return;
     const msgId = `smsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setSendingReply(true);
+    setErrorMsg('');
     try {
       await setDoc(doc(db, 'support_messages', msgId), {
         id: msgId,
@@ -132,7 +142,15 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
       });
       setReplyText('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `support_messages/${msgId}`);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : lang === 'bn'
+            ? 'রিপ্লাই পাঠানো যায়নি।'
+            : 'Failed to send reply.',
+      );
+    } finally {
+      setSendingReply(false);
     }
   };
 
@@ -294,7 +312,11 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
                           placeholder={lang === 'bn' ? 'সাপোর্ট টিমকে উত্তর দিন...' : 'Reply to support...'}
                           className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs"
                         />
-                        <button type="submit" className="px-3 py-2 rounded-lg bg-[#1D4ED8] text-white">
+                        <button
+                          type="submit"
+                          disabled={sendingReply || !replyText.trim()}
+                          className="px-3 py-2 rounded-lg bg-[#1D4ED8] text-white disabled:opacity-50"
+                        >
                           <Send className="w-3.5 h-3.5" />
                         </button>
                       </form>

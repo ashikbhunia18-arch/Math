@@ -56,10 +56,14 @@ service cloud.firestore {
       return !(key in data) || (data[key] is number && data[key] >= minVal);
     }
 
+    function isOptTimestamp(data, key) {
+      return !(key in data) || data[key] is timestamp;
+    }
+
     // --- Validation Blueprints ---
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'preferredLanguage', 'emailVerified', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'classLevel', 'phone', 'preferredLanguage', 'emailVerified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'classLevel', 'phone', 'preferredLanguage', 'emailVerified', 'authProvider', 'lastLoginAt', 'loginCount', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
@@ -69,6 +73,9 @@ service cloud.firestore {
         && isOptString(data, 'phone', 32)
         && data.preferredLanguage in ['bn', 'en']
         && data.emailVerified is bool
+        && isOptString(data, 'authProvider', 32)
+        && isOptTimestamp(data, 'lastLoginAt')
+        && isOptNum(data, 'loginCount', 0)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -387,19 +394,21 @@ service cloud.firestore {
         && incoming().uid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && (!('lastLoginAt' in incoming()) || incoming().lastLoginAt == request.time)
         && (incoming().role == 'student' || isAdmin());
       allow update: if isValidId(userId)
         && isValidUser(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && (!('lastLoginAt' in incoming()) || !incoming().diff(existing()).affectedKeys().hasAny(['lastLoginAt']) || incoming().lastLoginAt == request.time)
         && (
           isAdmin() ||
           (
             isOwner(userId)
             && incoming().role == existing().role
             && incoming().email == existing().email
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'classLevel', 'phone', 'preferredLanguage', 'emailVerified', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'classLevel', 'phone', 'preferredLanguage', 'emailVerified', 'authProvider', 'lastLoginAt', 'loginCount', 'updatedAt'])
           )
         );
       allow delete: if isValidId(userId) && isAdmin();

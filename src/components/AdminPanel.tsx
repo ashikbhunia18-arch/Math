@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -18,6 +18,7 @@ import {
   Bell,
   BookOpen,
   CheckCircle2,
+  Clock,
   CreditCard,
   Eye,
   FileText,
@@ -29,6 +30,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Settings,
   ShieldCheck,
   Trash2,
@@ -37,7 +39,7 @@ import {
   Users,
   Video,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db } from '../firebase/client';
 import {
   deleteStorageMediaIfApplicable,
   resolvePlayableMediaUrl,
@@ -45,6 +47,7 @@ import {
   uploadMediaWithProgress,
   validateDirectMediaUrl,
 } from '../utils/mediaUpload';
+import { formatSafeDateTime, parseSafeDateMs } from '../utils/liveClassUtils';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -229,6 +232,11 @@ export function AdminPanel({
   const [sAddress, setSAddress] = useState(settings?.officeAddress ?? '');
   const [sDefaultLang, setSDefaultLang] = useState<Language>(settings?.defaultLanguage ?? 'bn');
 
+  // Admin Login Activity search/filter & busy action guards
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentFilter, setStudentFilter] = useState<'all' | 'google' | 'email' | 'verified'>('all');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
   useEffect(() => {
     if (!settings) return;
     setSSiteName(settings.siteName ?? 'NEXT STEP');
@@ -303,12 +311,15 @@ export function AdminPanel({
       where('doubtId', '==', activeDoubt.id),
       limit(50),
     );
-    return onSnapshot(q, (snap) =>
-      setDoubtReplies(
-        snap.docs
-          .map((d) => d.data() as DoubtReply)
-          .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
-      ),
+    return onSnapshot(
+      q,
+      (snap) =>
+        setDoubtReplies(
+          snap.docs
+            .map((d) => d.data() as DoubtReply)
+            .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
+        ),
+      (err) => setErrMsg(err instanceof Error ? err.message : 'Failed to load doubt replies.'),
     );
   }, [activeDoubt]);
 
@@ -319,14 +330,42 @@ export function AdminPanel({
       where('ticketId', '==', activeTicket.id),
       limit(50),
     );
-    return onSnapshot(q, (snap) =>
-      setTicketMsgs(
-        snap.docs
-          .map((d) => d.data() as SupportMessage)
-          .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
-      ),
+    return onSnapshot(
+      q,
+      (snap) =>
+        setTicketMsgs(
+          snap.docs
+            .map((d) => d.data() as SupportMessage)
+            .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
+        ),
+      (err) => setErrMsg(err instanceof Error ? err.message : 'Failed to load support messages.'),
     );
   }, [activeTicket]);
+
+  const sortedStudents = useMemo(() => {
+    return [...students].sort((a, b) => {
+      const ma =
+        parseSafeDateMs(a.lastLoginAt) || parseSafeDateMs(a.updatedAt) || parseSafeDateMs(a.createdAt) || 0;
+      const mb =
+        parseSafeDateMs(b.lastLoginAt) || parseSafeDateMs(b.updatedAt) || parseSafeDateMs(b.createdAt) || 0;
+      return mb - ma;
+    });
+  }, [students]);
+
+  const filteredStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    return sortedStudents.filter((s) => {
+      if (studentFilter === 'google' && s.authProvider !== 'google') return false;
+      if (studentFilter === 'email' && s.authProvider === 'google') return false;
+      if (studentFilter === 'verified' && !s.emailVerified) return false;
+      if (!q) return true;
+      return (
+        (s.displayName || '').toLowerCase().includes(q) ||
+        (s.email || '').toLowerCase().includes(q) ||
+        (s.classLevel || '').toLowerCase().includes(q)
+      );
+    });
+  }, [sortedStudents, studentSearch, studentFilter]);
 
   // Verify strict Admin boundary
   if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) {
@@ -460,34 +499,48 @@ export function AdminPanel({
   };
 
   const handleDeleteCourse = async (courseId: string) => {
-    if (!window.confirm('Delete this course permanently?')) return;
+    const key = `course:${courseId}`;
+    setDeletingKey(key);
+    setErrMsg('');
     try {
       await deleteDoc(doc(db, 'courses', courseId));
+      setConfirmDeleteKey(null);
       setStatusMsg('Course deleted.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `courses/${courseId}`);
+      setErrMsg(err instanceof Error ? err.message : 'Failed to delete course.');
+    } finally {
+      setDeletingKey(null);
     }
   };
 
   const handleAddChapter = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!chapterCourseId || !chTitle.trim()) return;
-    const id = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const nextOrder = chapters.filter((c) => c.courseId === chapterCourseId).length + 1;
-    const coursePublished = courses.find((c) => c.id === chapterCourseId)?.isPublished ?? true;
-    await setDoc(doc(db, 'chapters', id), {
-      id,
-      courseId: chapterCourseId,
-      title: chTitle.trim().slice(0, 160),
-      titleBn: (chTitleBn || chTitle).trim().slice(0, 200),
-      orderIndex: nextOrder,
-      isPublished: coursePublished,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    setChTitle('');
-    setChTitleBn('');
-    setStatusMsg('Chapter added.');
+    setErrMsg('');
+    setStatusMsg('');
+    setBusyAction('add_chapter');
+    try {
+      const id = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextOrder = chapters.filter((c) => c.courseId === chapterCourseId).length + 1;
+      const coursePublished = courses.find((c) => c.id === chapterCourseId)?.isPublished ?? true;
+      await setDoc(doc(db, 'chapters', id), {
+        id,
+        courseId: chapterCourseId,
+        title: chTitle.trim().slice(0, 160),
+        titleBn: (chTitleBn || chTitle).trim().slice(0, 200),
+        orderIndex: nextOrder,
+        isPublished: coursePublished,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setChTitle('');
+      setChTitleBn('');
+      setStatusMsg('Chapter added.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to add chapter.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const ensureChapterExists = async (targetCourseId: string, selectedChapterId: string, customTitle?: string): Promise<string> => {
@@ -862,63 +915,80 @@ export function AdminPanel({
       setErrMsg('Please fill in course, live class title, and date/time.');
       return;
     }
-    const resolvedCh = await resolveLiveChapterId(
-      lcCourseId,
-      lcChapterId === '__custom__' ? '' : lcChapterId,
-      lcChapterName,
-      lcTitle,
-    );
-    setLcChapterId(resolvedCh);
-    const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const cleanedCustom = lcRoomName.trim().replace(/[^a-zA-Z0-9_-]/g, '');
-    const roomName = (cleanedCustom || `NextStep_Room_${id}`).slice(0, 120);
-    await setDoc(doc(db, 'live_classes', id), {
-      id,
-      courseId: lcCourseId,
-      chapterId: resolvedCh,
-      title: lcTitle.trim().slice(0, 180),
-      titleBn: (lcTitleBn || lcTitle).trim().slice(0, 200),
-      teacherName: lcTeacher.trim().slice(0, 100),
-      scheduledAt: lcDateTime,
-      status: 'scheduled',
-      roomName,
-      recordingStatus: 'idle',
-      createdBy: user.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await notifyAll(
-      'upcoming_live',
-      `Upcoming Live: ${lcTitle}`,
-      `আসন্ন লাইভ ক্লাস: ${lcTitleBn || lcTitle}`,
-      `Scheduled for ${new Date(lcDateTime).toLocaleString()}`,
-      `সময়: ${new Date(lcDateTime).toLocaleString()}`,
-      'live_classes',
-    );
-    setLcTitle('');
-    setLcTitleBn('');
-    setLcChapterName('');
-    setLcRoomName('');
-    setStatusMsg('Live class scheduled and students notified.');
+    setErrMsg('');
+    setStatusMsg('');
+    setBusyAction('create_live');
+    try {
+      const resolvedCh = await resolveLiveChapterId(
+        lcCourseId,
+        lcChapterId === '__custom__' ? '' : lcChapterId,
+        lcChapterName,
+        lcTitle,
+      );
+      setLcChapterId(resolvedCh);
+      const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const cleanedCustom = lcRoomName.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      const roomName = (cleanedCustom || `NextStep_Room_${id}`).slice(0, 120);
+      await setDoc(doc(db, 'live_classes', id), {
+        id,
+        courseId: lcCourseId,
+        chapterId: resolvedCh,
+        title: lcTitle.trim().slice(0, 180),
+        titleBn: (lcTitleBn || lcTitle).trim().slice(0, 200),
+        teacherName: (lcTeacher.trim() || 'NEXT STEP Live Faculty').slice(0, 100),
+        scheduledAt: lcDateTime,
+        status: 'scheduled',
+        roomName,
+        recordingStatus: 'idle',
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await notifyAll(
+        'upcoming_live',
+        `Upcoming Live: ${lcTitle}`,
+        `আসন্ন লাইভ ক্লাস: ${lcTitleBn || lcTitle}`,
+        `Scheduled for ${formatSafeDateTime(lcDateTime, 'en')}`,
+        `সময়: ${formatSafeDateTime(lcDateTime, 'bn')}`,
+        'live_classes',
+      ).catch(() => {});
+      setLcTitle('');
+      setLcTitleBn('');
+      setLcChapterName('');
+      setLcRoomName('');
+      setStatusMsg('Live class scheduled and students notified.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to schedule live class.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleTogglePublishRecording = async (rec: Recording) => {
-    const nextPub = !rec.isPublished;
-    await updateDoc(doc(db, 'recordings', rec.id), {
-      isPublished: nextPub,
-      updatedAt: serverTimestamp(),
-    });
-    if (nextPub) {
-      await notifyAll(
-        'recording_published',
-        `Recording Published: ${rec.title}`,
-        `রেকর্ডিং প্রকাশিত হয়েছে: ${rec.titleBn || rec.title}`,
-        'Watch the recorded live class from My Courses.',
-        'এখন আমার কোর্স থেকে রেকর্ডেড ক্লাসটি দেখতে পারবেন।',
-        'recorded_classes',
-      );
+    setErrMsg('');
+    setBusyAction(`rec_pub:${rec.id}`);
+    try {
+      const nextPub = !rec.isPublished;
+      await updateDoc(doc(db, 'recordings', rec.id), {
+        isPublished: nextPub,
+        updatedAt: serverTimestamp(),
+      });
+      if (nextPub) {
+        await notifyAll(
+          'recording_published',
+          `Recording Published: ${rec.title}`,
+          `রেকর্ডিং প্রকাশিত হয়েছে: ${rec.titleBn || rec.title}`,
+          'Watch the recorded live class from My Courses.',
+          'এখন আমার কোর্স থেকে রেকর্ডেড ক্লাসটি দেখতে পারবেন।',
+          'recorded_classes',
+        ).catch(() => {});
+      }
+      setStatusMsg(nextPub ? 'Recording published to students.' : 'Recording unpublished.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to update recording status.');
+    } finally {
+      setBusyAction(null);
     }
-    setStatusMsg(nextPub ? 'Recording published to students.' : 'Recording unpublished.');
   };
 
   const handleManualEnroll = async (e: React.FormEvent) => {
@@ -972,41 +1042,49 @@ export function AdminPanel({
   const handleReplyDoubt = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeDoubt || !doubtReplyText.trim()) return;
-    let solUrl = '';
-    if (doubtSolFile) {
-      const up = await uploadMediaWithProgress(doubtSolFile, 'image', activeDoubt.courseId, activeDoubt.chapterId, false, () => {});
-      solUrl = up.storagePath;
+    setErrMsg('');
+    setBusyAction(`reply_doubt:${activeDoubt.id}`);
+    try {
+      let solUrl = '';
+      if (doubtSolFile) {
+        const up = await uploadMediaWithProgress(doubtSolFile, 'image', activeDoubt.courseId, activeDoubt.chapterId, false, () => {});
+        solUrl = up.storagePath;
+      }
+      const repId = `drep_${Date.now()}`;
+      await setDoc(doc(db, 'doubt_replies', repId), {
+        id: repId,
+        doubtId: activeDoubt.id,
+        ownerId: activeDoubt.userId,
+        userId: user.uid,
+        userName: user.displayName,
+        senderRole: 'admin',
+        message: doubtReplyText.trim().slice(0, 3000),
+        ...(solUrl ? { solutionImageUrl: solUrl } : {}),
+        createdAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'doubts', activeDoubt.id), {
+        status: 'answered',
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'notifications', `notif_dbt_${Date.now()}`), {
+        id: `notif_dbt_${Date.now()}`,
+        userId: activeDoubt.userId,
+        type: 'doubt_answered',
+        title: `Doubt Answered: ${activeDoubt.title}`,
+        titleBn: `আপনার ডাউটের উত্তর দেওয়া হয়েছে: ${activeDoubt.title}`,
+        message: doubtReplyText.trim().slice(0, 200),
+        isRead: false,
+        linkView: 'doubts',
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
+      setDoubtReplyText('');
+      setDoubtSolFile(null);
+      setStatusMsg('Doubt reply sent and student notified.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to send doubt reply.');
+    } finally {
+      setBusyAction(null);
     }
-    const repId = `drep_${Date.now()}`;
-    await setDoc(doc(db, 'doubt_replies', repId), {
-      id: repId,
-      doubtId: activeDoubt.id,
-      ownerId: activeDoubt.userId,
-      userId: user.uid,
-      userName: user.displayName,
-      senderRole: 'admin',
-      message: doubtReplyText.trim().slice(0, 3000),
-      ...(solUrl ? { solutionImageUrl: solUrl } : {}),
-      createdAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'doubts', activeDoubt.id), {
-      status: 'answered',
-      updatedAt: serverTimestamp(),
-    });
-    await setDoc(doc(db, 'notifications', `notif_dbt_${Date.now()}`), {
-      id: `notif_dbt_${Date.now()}`,
-      userId: activeDoubt.userId,
-      type: 'doubt_answered',
-      title: `Doubt Answered: ${activeDoubt.title}`,
-      titleBn: `আপনার ডাউটের উত্তর দেওয়া হয়েছে: ${activeDoubt.title}`,
-      message: doubtReplyText.trim().slice(0, 200),
-      isRead: false,
-      linkView: 'doubts',
-      createdAt: serverTimestamp(),
-    });
-    setDoubtReplyText('');
-    setDoubtSolFile(null);
-    setStatusMsg('Doubt reply sent and student notified.');
   };
 
   const handleDeleteDoubt = async (d: Doubt) => {
@@ -1108,22 +1186,31 @@ export function AdminPanel({
   const handleReplyTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeTicket || !ticketReplyText.trim()) return;
-    const msgId = `smsg_${Date.now()}`;
-    await setDoc(doc(db, 'support_messages', msgId), {
-      id: msgId,
-      ticketId: activeTicket.id,
-      ownerId: activeTicket.userId,
-      userId: user.uid,
-      userName: user.displayName,
-      senderRole: 'admin',
-      message: ticketReplyText.trim().slice(0, 3000),
-      createdAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'support_tickets', activeTicket.id), {
-      status: 'in_progress',
-      updatedAt: serverTimestamp(),
-    });
-    setTicketReplyText('');
+    setErrMsg('');
+    setBusyAction(`reply_ticket:${activeTicket.id}`);
+    try {
+      const msgId = `smsg_${Date.now()}`;
+      await setDoc(doc(db, 'support_messages', msgId), {
+        id: msgId,
+        ticketId: activeTicket.id,
+        ownerId: activeTicket.userId,
+        userId: user.uid,
+        userName: user.displayName,
+        senderRole: 'admin',
+        message: ticketReplyText.trim().slice(0, 3000),
+        createdAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'support_tickets', activeTicket.id), {
+        status: 'in_progress',
+        updatedAt: serverTimestamp(),
+      });
+      setTicketReplyText('');
+      setStatusMsg('Support reply sent.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to send support reply.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const verifiedPayments = payments.filter((p) => p.status === 'verified');
@@ -1199,12 +1286,13 @@ export function AdminPanel({
         {/* 1. Dashboard */}
         {activeView === 'admin_dashboard' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="font-display text-2xl font-bold text-[#0A1633] flex items-center gap-2">
                 <BarChart3 className="w-6 h-6 text-[#1D4ED8]" />
                 {t(lang, 'admDashboard')}
               </h1>
               <button
+                type="button"
                 onClick={() => {
                   resetCourseForm();
                   onNavigate('admin_add_course');
@@ -1218,7 +1306,7 @@ export function AdminPanel({
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
               {[
-                { label: lang === 'bn' ? 'মোট শিক্ষার্থী' : 'Total Students', val: students.length },
+                { label: lang === 'bn' ? 'মোট লগইন ব্যবহারকারী' : 'Logged-In Users', val: students.length },
                 { label: lang === 'bn' ? 'মোট কোর্স' : 'Total Courses', val: courses.length },
                 { label: lang === 'bn' ? 'মোট এনরোলমেন্ট' : 'Total Enrollments', val: enrollments.filter((e) => e.status === 'active').length },
                 { label: lang === 'bn' ? 'ফ্রি কোর্স' : 'Free Courses', val: courses.filter((c) => c.isFree).length },
@@ -1235,15 +1323,62 @@ export function AdminPanel({
                 </div>
               ))}
             </div>
+
+            {/* Admin-Only Recent Logins Snapshot */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-[#0A1633] flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#1D4ED8]" />
+                    {lang === 'bn' ? 'সাম্প্রতিক পেজ লগইন (শুধুমাত্র অ্যাডমিন)' : 'Recent Page Logins (Admin Only)'}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {lang === 'bn'
+                      ? 'এই তালিকা শুধুমাত্র আপনি (Admin) দেখতে পাবেন, অন্য কেউ নয়।'
+                      : 'Strictly visible to verified Admin only.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('admin_students')}
+                  className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+                >
+                  {lang === 'bn' ? 'সব ব্যবহারকারী দেখুন →' : 'View All Users →'}
+                </button>
+              </div>
+              {sortedStudents.length === 0 ? (
+                <p className="text-xs text-slate-500 py-2">
+                  {lang === 'bn' ? 'এখনো কোনো লগইন রেকর্ড পাওয়া যায়নি।' : 'No user logins recorded yet.'}
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 text-xs">
+                  {sortedStudents.slice(0, 5).map((s) => (
+                    <div key={s.uid} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-bold text-[#0A1633]">{s.displayName}</span>
+                        <span className="text-slate-500 ml-2 font-mono-num break-all">{s.email}</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-slate-500 font-mono-num">
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-[#0A1633] font-semibold">
+                          {s.authProvider === 'google' ? 'Google' : 'Email'}
+                        </span>
+                        <span>{formatSafeDateTime(s.lastLoginAt || s.updatedAt || s.createdAt, lang)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
         {/* 2. Course Management + Chapters */}
         {activeView === 'admin_courses' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'admCourses')}</h1>
               <button
+                type="button"
                 onClick={() => {
                   resetCourseForm();
                   onNavigate('admin_add_course');
@@ -1267,58 +1402,97 @@ export function AdminPanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {courses.map((c) => (
-                      <tr key={c.id}>
-                        <td className="py-3 px-4 font-semibold text-[#0A1633]">{c.title}</td>
-                        <td className="py-3 px-4 text-slate-600">{c.classLevel} · {c.subject}</td>
-                        <td className="py-3 px-4 font-mono-num">{c.isFree ? 'Free' : `₹${c.price}`}</td>
-                        <td className="py-3 px-4">{c.isPublished ? 'Published' : 'Unpublished'}</td>
-                        <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                          <button
-                            onClick={async () => {
-                              const nextPub = !c.isPublished;
-                              await updateDoc(doc(db, 'courses', c.id), {
-                                isPublished: nextPub,
-                                updatedAt: serverTimestamp(),
-                              });
-                              await syncCoursePublishFlags(c.id, nextPub);
-                            }}
-                            className="text-[#1D4ED8] hover:underline font-semibold"
-                          >
-                            {c.isPublished ? t(lang, 'unpublish') : t(lang, 'publish')}
-                          </button>
-                          <button
-                            onClick={() => {
-                              setEditingCourseId(c.id);
-                              setCTitle(c.title);
-                              setCTitleBn(c.titleBn || '');
-                              setCClass(c.classLevel);
-                              setCSubject(c.subject);
-                              setCSubjectBn(c.subjectBn || '');
-                              setCTeacher(c.teacherName);
-                              setCDesc(c.description);
-                              setCDescBn(c.descriptionBn || '');
-                              setCDuration(c.durationLabel || '6 Months');
-                              setCPrice(c.price);
-                              setCIsFree(c.isFree);
-                              setCIsPublished(c.isPublished);
-                              setCIsPopular(Boolean(c.isPopular));
-                              setCThumb(c.thumbnailUrl || COURSE_MATH_SRC);
-                              onNavigate('admin_add_course');
-                            }}
-                            className="text-slate-700 hover:underline font-semibold"
-                          >
-                            {t(lang, 'edit')}
-                          </button>
-                          <button
-                            onClick={() => handleDeleteCourse(c.id)}
-                            className="text-red-600 hover:underline font-semibold"
-                          >
-                            {t(lang, 'delete')}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {courses.map((c) => {
+                      const delKey = `course:${c.id}`;
+                      const isConfirming = confirmDeleteKey === delKey;
+                      const isDeleting = deletingKey === delKey;
+                      return (
+                        <tr key={c.id}>
+                          <td className="py-3 px-4 font-semibold text-[#0A1633]">{c.title}</td>
+                          <td className="py-3 px-4 text-slate-600">{c.classLevel} · {c.subject}</td>
+                          <td className="py-3 px-4 font-mono-num">{c.isFree ? 'Free' : `₹${c.price}`}</td>
+                          <td className="py-3 px-4">{c.isPublished ? 'Published' : 'Unpublished'}</td>
+                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                            <button
+                              type="button"
+                              disabled={busyAction === `pub:${c.id}`}
+                              onClick={async () => {
+                                setErrMsg('');
+                                setBusyAction(`pub:${c.id}`);
+                                try {
+                                  const nextPub = !c.isPublished;
+                                  await updateDoc(doc(db, 'courses', c.id), {
+                                    isPublished: nextPub,
+                                    updatedAt: serverTimestamp(),
+                                  });
+                                  await syncCoursePublishFlags(c.id, nextPub);
+                                  setStatusMsg(nextPub ? 'Course published.' : 'Course unpublished.');
+                                } catch (err) {
+                                  setErrMsg(err instanceof Error ? err.message : 'Failed to update publish status.');
+                                } finally {
+                                  setBusyAction(null);
+                                }
+                              }}
+                              className="text-[#1D4ED8] hover:underline font-semibold disabled:opacity-50"
+                            >
+                              {c.isPublished ? t(lang, 'unpublish') : t(lang, 'publish')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCourseId(c.id);
+                                setCTitle(c.title);
+                                setCTitleBn(c.titleBn || '');
+                                setCClass(c.classLevel);
+                                setCSubject(c.subject);
+                                setCSubjectBn(c.subjectBn || '');
+                                setCTeacher(c.teacherName);
+                                setCDesc(c.description);
+                                setCDescBn(c.descriptionBn || '');
+                                setCDuration(c.durationLabel || '6 Months');
+                                setCPrice(c.price);
+                                setCIsFree(c.isFree);
+                                setCIsPublished(c.isPublished);
+                                setCIsPopular(Boolean(c.isPopular));
+                                setCThumb(c.thumbnailUrl || COURSE_MATH_SRC);
+                                onNavigate('admin_add_course');
+                              }}
+                              className="text-slate-700 hover:underline font-semibold"
+                            >
+                              {t(lang, 'edit')}
+                            </button>
+                            {isConfirming ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => handleDeleteCourse(c.id)}
+                                  className="px-2 py-0.5 rounded bg-red-600 text-white font-semibold disabled:opacity-50"
+                                >
+                                  {isDeleting ? '...' : 'Confirm'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteKey(null)}
+                                  className="px-2 py-0.5 rounded border border-slate-300 text-slate-600 font-semibold"
+                                >
+                                  Cancel
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKey(delKey)}
+                                className="text-red-600 hover:underline font-semibold"
+                              >
+                                {t(lang, 'delete')}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1353,8 +1527,12 @@ export function AdminPanel({
                   className="px-3 py-2 rounded-lg border border-slate-300 text-xs"
                 />
               </div>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white text-xs font-semibold">
-                Add Chapter
+              <button
+                type="submit"
+                disabled={busyAction === 'add_chapter'}
+                className="px-4 py-2 rounded-lg bg-[#0A1633] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {busyAction === 'add_chapter' ? t(lang, 'loading') : 'Add Chapter'}
               </button>
             </form>
           </div>
@@ -1760,8 +1938,14 @@ export function AdminPanel({
                   className="px-3 py-2 rounded-lg border border-slate-300 sm:col-span-2"
                 />
               </div>
-              <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
-                Schedule Live Class (Inbuilt Camera & Live Studio)
+              <button
+                type="submit"
+                disabled={busyAction === 'create_live'}
+                className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {busyAction === 'create_live'
+                  ? t(lang, 'loading')
+                  : 'Schedule Live Class (Inbuilt Camera & Live Studio)'}
               </button>
             </form>
 
@@ -1773,10 +1957,10 @@ export function AdminPanel({
                 const isDeleting = deletingKey === delKey;
                 return (
                   <div key={lc.id} className="p-3.5 rounded-xl bg-[#F4F6FA] flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-bold text-[#0A1633]">{lc.title}</div>
                       <div className="text-slate-500 font-mono-num">
-                        {new Date(lc.scheduledAt).toLocaleString()} · Room: {lc.roomName} · Status: {lc.status}
+                        {formatSafeDateTime(lc.scheduledAt, lang)} · Room: {lc.roomName} · Status: {lc.status}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1925,35 +2109,136 @@ export function AdminPanel({
           </div>
         )}
 
-        {/* 7. Student Management */}
+        {/* 7. Logged-In Users & Student Management (STRICTLY ADMIN-ONLY) */}
         {activeView === 'admin_students' && (
-          <div className="bg-white border border-slate-200 rounded-xl p-5">
-            <h1 className="font-display text-xl font-bold text-[#0A1633] mb-4">
-              {t(lang, 'admStudents')} ({students.length})
-            </h1>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 text-slate-500">
-                  <tr>
-                    <th className="py-2.5 pr-4">Name</th>
-                    <th className="py-2.5 pr-4">Email</th>
-                    <th className="py-2.5 pr-4">Class</th>
-                    <th className="py-2.5 pr-4">Role</th>
-                    <th className="py-2.5">Verified</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {students.map((s) => (
-                    <tr key={s.uid}>
-                      <td className="py-2.5 pr-4 font-semibold">{s.displayName}</td>
-                      <td className="py-2.5 pr-4 font-mono-num">{s.email}</td>
-                      <td className="py-2.5 pr-4">{s.classLevel || '-'}</td>
-                      <td className="py-2.5 pr-4">{s.role}</td>
-                      <td className="py-2.5">{s.emailVerified ? 'Verified' : 'Pending'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <div className="space-y-5">
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h1 className="font-display text-xl font-bold text-[#0A1633] flex items-center gap-2">
+                    <Users className="w-5 h-5 text-[#1D4ED8]" />
+                    {lang === 'bn'
+                      ? `পেজে লগইন করা ব্যবহারকারী ও শিক্ষার্থী (${students.length})`
+                      : `Logged-In Users & Students (${students.length})`}
+                  </h1>
+                  <p className="text-xs text-slate-500 mt-1 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'গোপনীয়তা সুরক্ষিত: কে কে লগইন করেছে তা শুধুমাত্র আপনি (Admin) দেখতে পাবেন, অন্য কেউ নয়।'
+                        : 'Private & Restricted: Only the verified Admin can view who has logged in.'}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-[#1D4ED8] font-semibold">
+                    Google: {students.filter((s) => s.authProvider === 'google').length}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold">
+                    Email: {students.filter((s) => s.authProvider !== 'google').length}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-semibold">
+                    Verified: {students.filter((s) => s.emailVerified).length}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5 text-xs">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={studentSearch}
+                    onChange={(e) => setStudentSearch(e.target.value)}
+                    placeholder={
+                      lang === 'bn'
+                        ? 'নাম, ইমেইল বা শ্রেণি দিয়ে খুঁজুন...'
+                        : 'Search by name, email, or class...'
+                    }
+                    className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-300"
+                  />
+                </div>
+                <select
+                  value={studentFilter}
+                  onChange={(e) =>
+                    setStudentFilter(e.target.value as 'all' | 'google' | 'email' | 'verified')
+                  }
+                  className="px-3 py-2 rounded-lg border border-slate-300 bg-white"
+                >
+                  <option value="all">{lang === 'bn' ? 'সকল লগইন' : 'All Logins'}</option>
+                  <option value="google">Google Login</option>
+                  <option value="email">Email / Password</option>
+                  <option value="verified">{lang === 'bn' ? 'ভেরিফায়েড' : 'Verified Only'}</option>
+                </select>
+              </div>
+
+              {filteredStudents.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  {lang === 'bn' ? 'কোনো ব্যবহারকারী পাওয়া যায়নি।' : 'No matching users found.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 text-slate-500 bg-slate-50">
+                      <tr>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'নাম' : 'Name'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'ইমেইল' : 'Email'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'পদ্ধতি' : 'Login Via'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'শ্রেণি' : 'Class'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'সর্বশেষ লগইন' : 'Last Login'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'মোট' : 'Count'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredStudents.map((s) => (
+                        <tr key={s.uid} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 font-semibold text-[#0A1633] whitespace-nowrap">
+                            {s.displayName}
+                            {s.role === 'admin' && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#0A1633] text-white text-[10px]">
+                                Admin
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-700">{s.email}</td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold ${
+                                s.authProvider === 'google'
+                                  ? 'bg-blue-50 text-[#1D4ED8]'
+                                  : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {s.authProvider === 'google' ? 'Google' : 'Email'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">{s.classLevel || '-'}</td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-slate-400" />
+                              {formatSafeDateTime(s.lastLoginAt || s.updatedAt || s.createdAt, lang)}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num font-bold text-[#0A1633]">
+                            {s.loginCount || 1}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`font-semibold ${
+                                s.emailVerified ? 'text-emerald-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {s.emailVerified ? 'Verified' : 'Pending'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2057,8 +2342,24 @@ export function AdminPanel({
                     </button>
                     {d.status !== 'resolved' && (
                       <button
-                        onClick={() => updateDoc(doc(db, 'doubts', d.id), { status: 'resolved', updatedAt: serverTimestamp() })}
-                        className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 text-xs font-semibold"
+                        type="button"
+                        disabled={busyAction === `resolve_doubt:${d.id}`}
+                        onClick={async () => {
+                          setErrMsg('');
+                          setBusyAction(`resolve_doubt:${d.id}`);
+                          try {
+                            await updateDoc(doc(db, 'doubts', d.id), {
+                              status: 'resolved',
+                              updatedAt: serverTimestamp(),
+                            });
+                            setStatusMsg('Doubt marked as resolved.');
+                          } catch (err) {
+                            setErrMsg(err instanceof Error ? err.message : 'Failed to update doubt.');
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-700 text-xs font-semibold disabled:opacity-50"
                       >
                         Mark Resolved
                       </button>
@@ -2108,10 +2409,14 @@ export function AdminPanel({
                       placeholder="Write step-by-step solution..."
                       className="w-full px-3 py-2 rounded-lg border border-slate-300"
                     />
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <input type="file" accept="image/*" onChange={(e) => setDoubtSolFile(e.target.files?.[0] || null)} />
-                      <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold">
-                        Send Solution
+                      <button
+                        type="submit"
+                        disabled={busyAction === `reply_doubt:${d.id}`}
+                        className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold disabled:opacity-50"
+                      >
+                        {busyAction === `reply_doubt:${d.id}` ? t(lang, 'loading') : 'Send Solution'}
                       </button>
                     </div>
                   </form>
@@ -2128,6 +2433,7 @@ export function AdminPanel({
               <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
                 <p className="text-sm text-slate-600">Create a course first before uploading study materials.</p>
                 <button
+                  type="button"
                   onClick={() => onNavigate('admin_add_course')}
                   className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold"
                 >
@@ -2241,13 +2547,26 @@ export function AdminPanel({
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 divide-y divide-slate-100 text-xs">
               {materials.map((m) => (
-                <div key={m.id} className="py-2.5 flex justify-between items-center">
-                  <span>{m.title} ({m.fileName})</span>
+                <div key={m.id} className="py-2.5 flex flex-wrap justify-between items-center gap-2">
+                  <span className="min-w-0 truncate">{m.title} ({m.fileName})</span>
                   <button
-                    onClick={() => deleteDoc(doc(db, 'study_materials', m.id))}
-                    className="text-red-600 font-semibold"
+                    type="button"
+                    disabled={deletingKey === `mat:${m.id}`}
+                    onClick={async () => {
+                      setErrMsg('');
+                      setDeletingKey(`mat:${m.id}`);
+                      try {
+                        await deleteDoc(doc(db, 'study_materials', m.id));
+                        setStatusMsg('Study material deleted.');
+                      } catch (err) {
+                        setErrMsg(err instanceof Error ? err.message : 'Failed to delete material.');
+                      } finally {
+                        setDeletingKey(null);
+                      }
+                    }}
+                    className="text-red-600 font-semibold shrink-0 disabled:opacity-50"
                   >
-                    Delete
+                    {deletingKey === `mat:${m.id}` ? 'Deleting...' : 'Delete'}
                   </button>
                 </div>
               ))}
@@ -2261,27 +2580,39 @@ export function AdminPanel({
             <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admSupport')}</h1>
             {tickets.map((tk) => (
               <div key={tk.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
-                <div className="flex justify-between items-start gap-4">
-                  <div>
+                <div className="flex flex-wrap justify-between items-start gap-4">
+                  <div className="min-w-0">
                     <div className="font-semibold text-[#1D4ED8]">{tk.category} · {tk.userEmail}</div>
                     <h3 className="text-sm font-bold text-[#0A1633]">{tk.subject}</h3>
                     <p className="text-slate-600 mt-1">{tk.description}</p>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
+                      type="button"
                       onClick={() => setActiveTicket(activeTicket?.id === tk.id ? null : tk)}
                       className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold"
                     >
                       View Thread
                     </button>
                     <button
-                      onClick={() =>
-                        updateDoc(doc(db, 'support_tickets', tk.id), {
-                          status: tk.status === 'closed' ? 'open' : 'closed',
-                          updatedAt: serverTimestamp(),
-                        })
-                      }
-                      className="px-3 py-1.5 rounded-lg border border-slate-300 font-semibold"
+                      type="button"
+                      disabled={busyAction === `tkt_status:${tk.id}`}
+                      onClick={async () => {
+                        setErrMsg('');
+                        setBusyAction(`tkt_status:${tk.id}`);
+                        try {
+                          await updateDoc(doc(db, 'support_tickets', tk.id), {
+                            status: tk.status === 'closed' ? 'open' : 'closed',
+                            updatedAt: serverTimestamp(),
+                          });
+                          setStatusMsg(tk.status === 'closed' ? 'Ticket reopened.' : 'Ticket closed.');
+                        } catch (err) {
+                          setErrMsg(err instanceof Error ? err.message : 'Failed to update ticket.');
+                        } finally {
+                          setBusyAction(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 font-semibold disabled:opacity-50"
                     >
                       {tk.status === 'closed' ? 'Reopen Ticket' : 'Close Ticket'}
                     </button>
@@ -2301,8 +2632,12 @@ export function AdminPanel({
                         placeholder="Reply to student..."
                         className="flex-1 px-3 py-2 rounded-lg border border-slate-300"
                       />
-                      <button type="submit" className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold">
-                        Send
+                      <button
+                        type="submit"
+                        disabled={busyAction === `reply_ticket:${tk.id}`}
+                        className="px-4 py-2 rounded-lg bg-[#0A1633] text-white font-semibold disabled:opacity-50"
+                      >
+                        {busyAction === `reply_ticket:${tk.id}` ? '...' : 'Send'}
                       </button>
                     </div>
                   </form>
@@ -2317,12 +2652,21 @@ export function AdminPanel({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await notifyAll(nType, nTitle, nTitleBn || nTitle, nMessage, nMessageBn || nMessage, 'dashboard');
-              setNTitle('');
-              setNTitleBn('');
-              setNMessage('');
-              setNMessageBn('');
-              setStatusMsg('Notification broadcast sent.');
+              setErrMsg('');
+              setStatusMsg('');
+              setBusyAction('broadcast_notif');
+              try {
+                await notifyAll(nType, nTitle, nTitleBn || nTitle, nMessage, nMessageBn || nMessage, 'dashboard');
+                setNTitle('');
+                setNTitleBn('');
+                setNMessage('');
+                setNMessageBn('');
+                setStatusMsg('Notification broadcast sent.');
+              } catch (err) {
+                setErrMsg(err instanceof Error ? err.message : 'Failed to send notification.');
+              } finally {
+                setBusyAction(null);
+              }
             }}
             className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 text-xs"
           >
@@ -2339,8 +2683,12 @@ export function AdminPanel({
             <input value={nTitleBn} onChange={(e) => setNTitleBn(e.target.value)} placeholder="শিরোনাম (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
             <textarea required rows={3} value={nMessage} onChange={(e) => setNMessage(e.target.value)} placeholder="Message (English)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
             <textarea rows={3} value={nMessageBn} onChange={(e) => setNMessageBn(e.target.value)} placeholder="বার্তা (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
-            <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
-              Send Broadcast Notification
+            <button
+              type="submit"
+              disabled={busyAction === 'broadcast_notif'}
+              className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold disabled:opacity-50"
+            >
+              {busyAction === 'broadcast_notif' ? t(lang, 'loading') : 'Send Broadcast Notification'}
             </button>
           </form>
         )}
@@ -2351,24 +2699,33 @@ export function AdminPanel({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const id = `ann_${Date.now()}`;
-                await setDoc(doc(db, 'announcements', id), {
-                  id,
-                  title: aTitle.trim(),
-                  titleBn: (aTitleBn || aTitle).trim(),
-                  body: aBody.trim(),
-                  bodyBn: (aBodyBn || aBody).trim(),
-                  isPinned: aPinned,
-                  isPublished: true,
-                  createdBy: user.uid,
-                  createdAt: serverTimestamp(),
-                  updatedAt: serverTimestamp(),
-                });
-                setATitle('');
-                setATitleBn('');
-                setABody('');
-                setABodyBn('');
-                setStatusMsg('Announcement published.');
+                setErrMsg('');
+                setStatusMsg('');
+                setBusyAction('publish_ann');
+                try {
+                  const id = `ann_${Date.now()}`;
+                  await setDoc(doc(db, 'announcements', id), {
+                    id,
+                    title: aTitle.trim().slice(0, 180),
+                    titleBn: (aTitleBn || aTitle).trim().slice(0, 200),
+                    body: aBody.trim().slice(0, 2000),
+                    bodyBn: (aBodyBn || aBody).trim().slice(0, 2000),
+                    isPinned: aPinned,
+                    isPublished: true,
+                    createdBy: user.uid,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                  setATitle('');
+                  setATitleBn('');
+                  setABody('');
+                  setABodyBn('');
+                  setStatusMsg('Announcement published.');
+                } catch (err) {
+                  setErrMsg(err instanceof Error ? err.message : 'Failed to publish announcement.');
+                } finally {
+                  setBusyAction(null);
+                }
               }}
               className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3 text-xs"
             >
@@ -2379,21 +2736,41 @@ export function AdminPanel({
               <textarea rows={3} value={aBodyBn} onChange={(e) => setABodyBn(e.target.value)} placeholder="ঘোষণার বিস্তারিত (বাংলা)" className="w-full px-3 py-2 rounded-lg border border-slate-300" />
               <label className="inline-flex items-center gap-2"><input type="checkbox" checked={aPinned} onChange={(e) => setAPinned(e.target.checked)} /> Pin on Homepage</label>
               <div>
-                <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold">
-                  Publish Announcement
+                <button
+                  type="submit"
+                  disabled={busyAction === 'publish_ann'}
+                  className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white font-semibold disabled:opacity-50"
+                >
+                  {busyAction === 'publish_ann' ? t(lang, 'loading') : 'Publish Announcement'}
                 </button>
               </div>
             </form>
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 divide-y divide-slate-100 text-xs">
               {announcements.map((a) => (
-                <div key={a.id} className="py-3 flex justify-between items-center">
-                  <div>
+                <div key={a.id} className="py-3 flex flex-wrap justify-between items-center gap-2">
+                  <div className="min-w-0">
                     <div className="font-bold text-[#0A1633]">{a.title}</div>
                     <div className="text-slate-500">{a.body}</div>
                   </div>
-                  <button onClick={() => deleteDoc(doc(db, 'announcements', a.id))} className="text-red-600 font-semibold">
-                    Delete
+                  <button
+                    type="button"
+                    disabled={deletingKey === `ann:${a.id}`}
+                    onClick={async () => {
+                      setErrMsg('');
+                      setDeletingKey(`ann:${a.id}`);
+                      try {
+                        await deleteDoc(doc(db, 'announcements', a.id));
+                        setStatusMsg('Announcement deleted.');
+                      } catch (err) {
+                        setErrMsg(err instanceof Error ? err.message : 'Failed to delete announcement.');
+                      } finally {
+                        setDeletingKey(null);
+                      }
+                    }}
+                    className="text-red-600 font-semibold shrink-0 disabled:opacity-50"
+                  >
+                    {deletingKey === `ann:${a.id}` ? 'Deleting...' : 'Delete'}
                   </button>
                 </div>
               ))}

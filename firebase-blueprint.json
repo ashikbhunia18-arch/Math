@@ -14,6 +14,9 @@
         "phone": { "type": "string", "maxLength": 32 },
         "preferredLanguage": { "type": "string", "enum": ["bn", "en"] },
         "emailVerified": { "type": "boolean" },
+        "authProvider": { "type": "string", "maxLength": 32 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "loginCount": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

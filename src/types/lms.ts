@@ -46,6 +46,9 @@ export interface UserProfile {
   phone?: string;
   preferredLanguage: Language;
   emailVerified: boolean;
+  authProvider?: string;
+  lastLoginAt?: unknown;
+  loginCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

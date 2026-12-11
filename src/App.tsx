@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getRedirectResult, onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   collection,
   doc,
   getDoc,
+  increment,
   limit,
   onSnapshot,
   query,
@@ -13,6 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
   Bell,
   BookOpen,
   GraduationCap,
@@ -46,8 +48,9 @@ import {
 } from './components/MaterialsNotificationsAccount';
 import { StudentDashboard } from './components/StudentDashboard';
 import { SupportView } from './components/SupportView';
-import { auth, db, ensureAuthPersistence, handleFirestoreError, OperationType } from './firebase/client';
+import { auth, db, ensureAuthPersistence } from './firebase/client';
 import { t } from './i18n/translations';
+import { formatSafeDateTime, sortLiveClasses } from './utils/liveClassUtils';
 import {
   ADMIN_EMAIL,
   CLASS_LEVELS,
@@ -87,6 +90,13 @@ function MainApp() {
   }>({ open: false, mode: 'login' });
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [classFilter, setClassFilter] = useState<string>('all');
+  const [dataError, setDataError] = useState<string>('');
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
+  const [syncEpoch, setSyncEpoch] = useState<number>(0);
+
+  const trackedLoginUidRef = useRef<string | null>(null);
+  const pendingLiveClassRef = useRef<LiveClass | null>(null);
+  const pendingViewRef = useRef<AppView | null>(null);
 
   // Firestore Collections State
   const [courses, setCourses] = useState<Course[]>([]);
@@ -132,17 +142,31 @@ function MainApp() {
     if (params.get('mode') === 'resetPassword' && params.get('oobCode')) {
       setAuthModal({ open: true, mode: 'reset', oobCode: params.get('oobCode') || '' });
     }
-    if (params.get('view') === 'courses' || params.get('view') === 'all_courses') {
+    const rawView = params.get('view');
+    if (rawView === 'courses' || rawView === 'all_courses') {
       setActiveView('all_courses');
+    } else if (rawView === 'free_classes') {
+      setActiveView('free_classes');
+    } else if (
+      rawView === 'live_classes' ||
+      rawView === 'my_courses' ||
+      rawView === 'doubts' ||
+      rawView === 'support' ||
+      rawView === 'dashboard'
+    ) {
+      pendingViewRef.current = rawView;
     }
   }, []);
 
-  // Auth Readiness Gate + Persistent Session Hydration + Admin role verification directly via Firebase Auth
+  // Auth Readiness Gate + Persistent Session Hydration + Admin role verification + Login tracking
   useEffect(() => {
     void ensureAuthPersistence();
-    getRedirectResult(auth).catch(() => {});
+    getRedirectResult(auth).catch((err) => {
+      console.warn('Redirect sign-in result check:', err);
+    });
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        trackedLoginUidRef.current = null;
         setUserProfile(null);
         setAuthReady(true);
         return;
@@ -176,6 +200,14 @@ function MainApp() {
         .slice(0, 32);
       const safePhone = cachedDisplayPrefs.phone ? cachedDisplayPrefs.phone.trim().slice(0, 32) : '';
 
+      const rawProvider = fbUser.providerData[0]?.providerId || 'password';
+      const providerLabel =
+        rawProvider === 'google.com'
+          ? 'google'
+          : rawProvider === 'password'
+            ? 'email'
+            : rawProvider.slice(0, 32);
+
       // Immediately hydrate baseline profile from Firebase Auth session so slow/offline Firestore reads never look logged out
       const baselineProfile: UserProfile = {
         uid: fbUser.uid,
@@ -191,29 +223,44 @@ function MainApp() {
             ? cachedDisplayPrefs.preferredLanguage
             : lang,
         emailVerified: verifiedEmailFlag,
+        authProvider: providerLabel,
       };
       setUserProfile(baselineProfile);
       setAuthReady(true);
 
-      // Restore last active portal view if user returned to app while still signed in
-      const savedView = localStorage.getItem('ns_last_view') as AppView | null;
-      const params = new URLSearchParams(window.location.search);
-      if (!params.get('view') && savedView && savedView !== 'home') {
-        if (savedView.startsWith('admin_') && verifiedRole !== 'admin') {
-          setActiveView('dashboard');
-        } else if (savedView === 'live_classroom') {
-          setActiveView('live_classes');
-        } else if (savedView === 'course_detail') {
-          setActiveView('all_courses');
-        } else {
-          setActiveView(savedView);
+      // Priority 1: Enter pending live class if user clicked "Join Live" before logging in
+      if (pendingLiveClassRef.current) {
+        const targetLc = pendingLiveClassRef.current;
+        pendingLiveClassRef.current = null;
+        setActiveLiveClass(targetLc);
+        setActiveView('live_classroom');
+      } else if (pendingViewRef.current) {
+        const nextView = pendingViewRef.current;
+        pendingViewRef.current = null;
+        setActiveView(nextView);
+      } else {
+        // Restore last active portal view if user returned to app while still signed in
+        const savedView = localStorage.getItem('ns_last_view') as AppView | null;
+        const params = new URLSearchParams(window.location.search);
+        if (!params.get('view') && savedView && savedView !== 'home') {
+          if (savedView.startsWith('admin_') && verifiedRole !== 'admin') {
+            setActiveView('dashboard');
+          } else if (savedView === 'live_classroom') {
+            setActiveView('live_classes');
+          } else if (savedView === 'course_detail') {
+            setActiveView('all_courses');
+          } else {
+            setActiveView(savedView);
+          }
         }
       }
 
       const userRef = doc(db, 'users', fbUser.uid);
+      const isNewAuthSession = trackedLoginUidRef.current !== fbUser.uid;
       try {
         const snap = await getDoc(userRef);
         if (!snap.exists()) {
+          trackedLoginUidRef.current = fbUser.uid;
           await setDoc(userRef, {
             uid: fbUser.uid,
             displayName: baselineProfile.displayName,
@@ -224,6 +271,9 @@ function MainApp() {
             ...(safePhone ? { phone: safePhone } : {}),
             preferredLanguage: baselineProfile.preferredLanguage,
             emailVerified: baselineProfile.emailVerified,
+            authProvider: providerLabel,
+            lastLoginAt: serverTimestamp(),
+            loginCount: 1,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -244,18 +294,32 @@ function MainApp() {
           const data = snap.data() as UserProfile;
           const syncedRole =
             fbUser.email === ADMIN_EMAIL && verifiedEmailFlag ? 'admin' : 'student';
-          if (data.role !== syncedRole || data.emailVerified !== verifiedEmailFlag) {
+          const needsRoleSync =
+            data.role !== syncedRole || data.emailVerified !== verifiedEmailFlag;
+
+          if (needsRoleSync || isNewAuthSession) {
+            trackedLoginUidRef.current = fbUser.uid;
             await updateDoc(userRef, {
-              role: syncedRole,
-              emailVerified: verifiedEmailFlag,
+              ...(needsRoleSync ? { role: syncedRole, emailVerified: verifiedEmailFlag } : {}),
+              ...(isNewAuthSession
+                ? {
+                    authProvider: providerLabel,
+                    lastLoginAt: serverTimestamp(),
+                    loginCount: increment(1),
+                  }
+                : {}),
               updatedAt: serverTimestamp(),
-            }).catch(() => {});
+            }).catch((err) => {
+              console.warn('Login activity sync warning:', err);
+            });
           }
+
           const mergedProfile: UserProfile = {
             ...data,
             uid: fbUser.uid,
             role: syncedRole,
             emailVerified: verifiedEmailFlag,
+            authProvider: providerLabel,
           };
           setUserProfile(mergedProfile);
           if (data.preferredLanguage === 'en' || data.preferredLanguage === 'bn') {
@@ -283,52 +347,85 @@ function MainApp() {
     return unsub;
   }, []);
 
+  const isVerifiedAdminUser = Boolean(
+    userProfile &&
+      userProfile.role === 'admin' &&
+      userProfile.email === ADMIN_EMAIL &&
+      userProfile.emailVerified,
+  );
+
+  const reportListenerError = (label: string, err: unknown) => {
+    console.error(`Firestore ${label} listener error:`, err);
+    setDataError((prev) =>
+      prev ||
+      (lang === 'bn'
+        ? `ডেটা লোড করতে সমস্যা হয়েছে (${label})। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।`
+        : `Failed to load ${label}. Please check your connection and retry.`),
+    );
+  };
+
   // Public catalog listeners (published courses, announcements, scheduled/live classes, settings)
   useEffect(() => {
-    const isAdmin =
-      userProfile?.role === 'admin' &&
-      userProfile.email === ADMIN_EMAIL &&
-      userProfile.emailVerified;
-    const coursesQuery = isAdmin
+    setCatalogLoading(true);
+    setDataError('');
+    const coursesQuery = isVerifiedAdminUser
       ? query(collection(db, 'courses'), limit(100))
       : query(collection(db, 'courses'), where('isPublished', '==', true), limit(100));
 
     const unsubCourses = onSnapshot(
       coursesQuery,
-      (snap) => setCourses(snap.docs.map((d) => d.data() as Course)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'courses'),
+      (snap) => {
+        setCourses(snap.docs.map((d) => d.data() as Course));
+        setCatalogLoading(false);
+      },
+      (err) => {
+        setCatalogLoading(false);
+        reportListenerError('courses', err);
+      },
     );
 
-    const chaptersQuery = isAdmin
+    const chaptersQuery = isVerifiedAdminUser
       ? query(collection(db, 'chapters'), limit(200))
       : query(collection(db, 'chapters'), where('isPublished', '==', true), limit(200));
-    const unsubChapters = onSnapshot(chaptersQuery, (snap) =>
-      setChapters(snap.docs.map((d) => d.data() as Chapter)),
+    const unsubChapters = onSnapshot(
+      chaptersQuery,
+      (snap) => setChapters(snap.docs.map((d) => d.data() as Chapter)),
+      (err) => reportListenerError('chapters', err),
     );
 
-    const lessonsQuery = isAdmin
+    const lessonsQuery = isVerifiedAdminUser
       ? query(collection(db, 'lessons'), limit(300))
       : query(collection(db, 'lessons'), where('isPublished', '==', true), limit(300));
-    const unsubLessons = onSnapshot(lessonsQuery, (snap) =>
-      setLessons(snap.docs.map((d) => d.data() as Lesson)),
+    const unsubLessons = onSnapshot(
+      lessonsQuery,
+      (snap) => setLessons(snap.docs.map((d) => d.data() as Lesson)),
+      (err) => reportListenerError('lessons', err),
     );
 
-    const annQuery = isAdmin
+    const annQuery = isVerifiedAdminUser
       ? query(collection(db, 'announcements'), limit(30))
       : query(collection(db, 'announcements'), where('isPublished', '==', true), limit(30));
-    const unsubAnn = onSnapshot(annQuery, (snap) =>
-      setAnnouncements(snap.docs.map((d) => d.data() as Announcement)),
+    const unsubAnn = onSnapshot(
+      annQuery,
+      (snap) => setAnnouncements(snap.docs.map((d) => d.data() as Announcement)),
+      (err) => reportListenerError('announcements', err),
     );
 
-    const unsubSettings = onSnapshot(doc(db, 'settings', 'main'), (snap) => {
-      if (snap.exists()) setSettings(snap.data() as WebsiteSettings);
-    });
+    const unsubSettings = onSnapshot(
+      doc(db, 'settings', 'main'),
+      (snap) => {
+        if (snap.exists()) setSettings(snap.data() as WebsiteSettings);
+      },
+      (err) => console.warn('Settings listener warning:', err),
+    );
 
-    const liveQuery = isAdmin
+    const liveQuery = isVerifiedAdminUser
       ? query(collection(db, 'live_classes'), limit(50))
       : query(collection(db, 'live_classes'), where('status', 'in', ['scheduled', 'live']), limit(50));
-    const unsubLive = onSnapshot(liveQuery, (snap) =>
-      setLiveClasses(snap.docs.map((d) => d.data() as LiveClass)),
+    const unsubLive = onSnapshot(
+      liveQuery,
+      (snap) => setLiveClasses(snap.docs.map((d) => d.data() as LiveClass)),
+      (err) => reportListenerError('live classes', err),
     );
 
     return () => {
@@ -339,11 +436,12 @@ function MainApp() {
       unsubSettings();
       unsubLive();
     };
-  }, [userProfile?.role]);
+  }, [isVerifiedAdminUser, syncEpoch]);
 
   // Authenticated listeners (enrollments, progress, recordings, doubts, materials, tickets, payments, notifications)
+  const currentUid = userProfile?.uid;
   useEffect(() => {
-    if (!authReady || !userProfile) {
+    if (!authReady || !currentUid) {
       setEnrollments([]);
       setProgressList([]);
       setPayments([]);
@@ -353,78 +451,84 @@ function MainApp() {
       setStudents([]);
       return;
     }
-    const isAdmin =
-      userProfile.role === 'admin' &&
-      userProfile.email === ADMIN_EMAIL &&
-      userProfile.emailVerified;
-    const uid = userProfile.uid;
+    const uid = currentUid;
 
     const unsubs: (() => void)[] = [];
     unsubs.push(
       onSnapshot(
-        isAdmin
+        isVerifiedAdminUser
           ? query(collection(db, 'enrollments'), limit(200))
           : query(collection(db, 'enrollments'), where('userId', '==', uid), limit(100)),
         (snap) => setEnrollments(snap.docs.map((d) => d.data() as Enrollment)),
-        (err) => console.error('Enrollments listener error:', err),
+        (err) => reportListenerError('enrollments', err),
       ),
     );
     unsubs.push(
       onSnapshot(
         query(collection(db, 'lesson_progress'), where('userId', '==', uid), limit(200)),
         (snap) => setProgressList(snap.docs.map((d) => d.data() as LessonProgress)),
+        (err) => reportListenerError('progress', err),
       ),
     );
     unsubs.push(
       onSnapshot(
-        isAdmin
+        isVerifiedAdminUser
           ? query(collection(db, 'payments'), limit(200))
           : query(collection(db, 'payments'), where('userId', '==', uid), limit(100)),
         (snap) => setPayments(snap.docs.map((d) => d.data() as PaymentRecord)),
+        (err) => reportListenerError('payments', err),
       ),
     );
     unsubs.push(
       onSnapshot(
-        isAdmin
+        isVerifiedAdminUser
           ? query(collection(db, 'recordings'), limit(100))
           : query(collection(db, 'recordings'), where('isPublished', '==', true), limit(100)),
         (snap) => setRecordings(snap.docs.map((d) => d.data() as Recording)),
+        (err) => reportListenerError('recordings', err),
       ),
     );
     unsubs.push(
       onSnapshot(
-        isAdmin
+        isVerifiedAdminUser
           ? query(collection(db, 'doubts'), limit(150))
           : query(collection(db, 'doubts'), where('userId', '==', uid), limit(100)),
         (snap) => setDoubts(snap.docs.map((d) => d.data() as Doubt)),
-      ),
-    );
-    unsubs.push(
-      onSnapshot(query(collection(db, 'study_materials'), limit(150)), (snap) =>
-        setMaterials(snap.docs.map((d) => d.data() as StudyMaterial)),
+        (err) => reportListenerError('doubts', err),
       ),
     );
     unsubs.push(
       onSnapshot(
-        isAdmin
+        query(collection(db, 'study_materials'), limit(150)),
+        (snap) => setMaterials(snap.docs.map((d) => d.data() as StudyMaterial)),
+        (err) => reportListenerError('study materials', err),
+      ),
+    );
+    unsubs.push(
+      onSnapshot(
+        isVerifiedAdminUser
           ? query(collection(db, 'notifications'), limit(100))
           : query(collection(db, 'notifications'), where('userId', 'in', [uid, 'all']), limit(50)),
         (snap) => setNotifications(snap.docs.map((d) => d.data() as AppNotification)),
+        (err) => reportListenerError('notifications', err),
       ),
     );
     unsubs.push(
       onSnapshot(
-        isAdmin
+        isVerifiedAdminUser
           ? query(collection(db, 'support_tickets'), limit(150))
           : query(collection(db, 'support_tickets'), where('userId', '==', uid), limit(100)),
         (snap) => setTickets(snap.docs.map((d) => d.data() as SupportTicket)),
+        (err) => reportListenerError('support tickets', err),
       ),
     );
 
-    if (isAdmin) {
+    if (isVerifiedAdminUser) {
       unsubs.push(
-        onSnapshot(query(collection(db, 'users'), limit(200)), (snap) =>
-          setStudents(snap.docs.map((d) => d.data() as UserProfile)),
+        onSnapshot(
+          query(collection(db, 'users'), limit(200)),
+          (snap) => setStudents(snap.docs.map((d) => d.data() as UserProfile)),
+          (err) => reportListenerError('user accounts', err),
         ),
       );
     }
@@ -432,12 +536,31 @@ function MainApp() {
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [authReady, userProfile]);
+  }, [authReady, currentUid, isVerifiedAdminUser, syncEpoch]);
 
-  const enrolledCourseIds = new Set(
-    enrollments
-      .filter((e) => e.userId === userProfile?.uid && e.status === 'active')
-      .map((e) => e.courseId),
+  const sortedLiveClasses = useMemo(() => sortLiveClasses(liveClasses), [liveClasses]);
+
+  const resolvedSelectedCourse = useMemo(
+    () => (selectedCourse ? courses.find((c) => c.id === selectedCourse.id) || selectedCourse : null),
+    [courses, selectedCourse],
+  );
+
+  const resolvedActiveLiveClass = useMemo(
+    () =>
+      activeLiveClass
+        ? liveClasses.find((lc) => lc.id === activeLiveClass.id) || activeLiveClass
+        : null,
+    [liveClasses, activeLiveClass],
+  );
+
+  const enrolledCourseIds = useMemo(
+    () =>
+      new Set(
+        enrollments
+          .filter((e) => e.userId === userProfile?.uid && e.status === 'active')
+          .map((e) => e.courseId),
+      ),
+    [enrollments, userProfile?.uid],
   );
 
   const upsertLocalEnrollment = (enr: Enrollment) => {
@@ -450,12 +573,17 @@ function MainApp() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const isVerifiedAdminUser = Boolean(
-    userProfile &&
-      userProfile.role === 'admin' &&
-      userProfile.email === ADMIN_EMAIL &&
-      userProfile.emailVerified,
-  );
+  const handleJoinLiveClass = (lc: LiveClass) => {
+    setMobileDrawerOpen(false);
+    if (!userProfile) {
+      pendingLiveClassRef.current = lc;
+      setAuthModal({ open: true, mode: 'login' });
+      return;
+    }
+    setActiveLiveClass(lc);
+    setActiveView('live_classroom');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleNavigate = (view: AppView) => {
     setMobileDrawerOpen(false);
@@ -469,6 +597,7 @@ function MainApp() {
       view !== 'free_classes' &&
       view !== 'course_detail'
     ) {
+      pendingViewRef.current = view;
       setAuthModal({ open: true, mode: 'login' });
       return;
     }
@@ -487,30 +616,68 @@ function MainApp() {
   };
 
   const handleLogout = async () => {
-    localStorage.removeItem('ns_last_view');
-    await signOut(auth);
-    setActiveView('home');
-    setSelectedCourse(null);
-    setActiveLiveClass(null);
+    try {
+      localStorage.removeItem('ns_last_view');
+      pendingLiveClassRef.current = null;
+      pendingViewRef.current = null;
+      await signOut(auth);
+      setActiveView('home');
+      setSelectedCourse(null);
+      setActiveLiveClass(null);
+    } catch (err) {
+      setDataError(
+        err instanceof Error
+          ? err.message
+          : lang === 'bn'
+            ? 'লগআউট করতে সমস্যা হয়েছে।'
+            : 'Failed to sign out.',
+      );
+    }
   };
 
   // Public Homepage View when activeView === 'home'
   if (activeView === 'home') {
     return (
       <>
+        {dataError && (
+          <div className="bg-red-50 border-b border-red-200 px-4 py-2.5 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{dataError}</span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSyncEpoch((e) => e + 1)}
+                className="px-2.5 py-1 rounded bg-red-700 text-white font-semibold"
+              >
+                {lang === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDataError('')}
+                className="px-2 py-1 text-red-700 hover:underline font-semibold"
+              >
+                {lang === 'bn' ? 'বন্ধ করুন' : 'Dismiss'}
+              </button>
+            </div>
+          </div>
+        )}
         <HomePage
           lang={lang}
           onToggleLang={handleToggleLang}
           user={userProfile}
           authReady={authReady}
+          catalogLoading={catalogLoading}
           courses={courses}
           lessons={lessons}
-          liveClasses={liveClasses}
+          liveClasses={sortedLiveClasses}
           announcements={announcements}
           enrolledCourseIds={enrolledCourseIds}
           settings={settings}
           onOpenAuth={(mode) => setAuthModal({ open: true, mode })}
           onSelectCourse={handleSelectCourse}
+          onJoinLiveClass={handleJoinLiveClass}
           onNavigate={handleNavigate}
         />
         <AuthModal
@@ -518,7 +685,11 @@ function MainApp() {
           initialMode={authModal.mode}
           resetOobCode={authModal.oobCode}
           lang={lang}
-          onClose={() => setAuthModal({ open: false, mode: 'login' })}
+          onClose={() => {
+            pendingLiveClassRef.current = null;
+            pendingViewRef.current = null;
+            setAuthModal({ open: false, mode: 'login' });
+          }}
         />
       </>
     );
@@ -546,11 +717,11 @@ function MainApp() {
   const isAdminView = activeView.startsWith('admin_') && isVerifiedAdminUser;
 
   return (
-    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] flex flex-col lg:flex-row pb-20 lg:pb-0">
+    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] flex flex-col lg:flex-row pb-20 lg:pb-0 overflow-x-clip">
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
         <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between">
-          <button onClick={() => handleNavigate('home')}>
+          <button type="button" onClick={() => handleNavigate('home')}>
             <BrandLogo size="sm" />
           </button>
         </div>
@@ -558,6 +729,7 @@ function MainApp() {
         <nav className="flex-1 overflow-y-auto p-3 space-y-1">
           {userProfile && (
             <button
+              type="button"
               onClick={() => handleNavigate('dashboard')}
               className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
                 activeView === 'dashboard'
@@ -575,6 +747,7 @@ function MainApp() {
             const active = activeView === item.id;
             return (
               <button
+                type="button"
                 key={item.id}
                 onClick={() => handleNavigate(item.id)}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
@@ -589,6 +762,7 @@ function MainApp() {
 
           {isVerifiedAdminUser && (
             <button
+              type="button"
               onClick={() => handleNavigate('admin_dashboard')}
               className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-bold mt-3 border transition-colors ${
                 isAdminView
@@ -605,6 +779,7 @@ function MainApp() {
         <div className="p-3 border-t border-slate-200 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
             <button
+              type="button"
               onClick={() => handleToggleLang('bn')}
               className={`px-2 py-1 text-[11px] font-bold rounded ${
                 lang === 'bn' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
@@ -613,6 +788,7 @@ function MainApp() {
               বাংলা
             </button>
             <button
+              type="button"
               onClick={() => handleToggleLang('en')}
               className={`px-2 py-1 text-[11px] font-bold rounded ${
                 lang === 'en' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
@@ -623,6 +799,7 @@ function MainApp() {
           </div>
           {userProfile ? (
             <button
+              type="button"
               onClick={handleLogout}
               className="p-2 rounded-lg text-slate-600 hover:text-red-600 hover:bg-red-50"
               aria-label="Logout"
@@ -631,6 +808,7 @@ function MainApp() {
             </button>
           ) : (
             <button
+              type="button"
               onClick={() => setAuthModal({ open: true, mode: 'login' })}
               className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
             >
@@ -643,53 +821,55 @@ function MainApp() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact Mobile / Context Header */}
-        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between lg:justify-end gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-2 lg:hidden">
+        <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between lg:justify-end gap-2 sm:gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-1.5 sm:gap-2 lg:hidden min-w-0">
             <button
+              type="button"
               onClick={() => setMobileDrawerOpen(!mobileDrawerOpen)}
-              className="p-2 rounded-lg hover:bg-slate-100"
+              className="p-1.5 rounded-lg hover:bg-slate-100 shrink-0"
               aria-label="Menu"
             >
               {mobileDrawerOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
-            <button onClick={() => handleNavigate('home')}>
+            <button type="button" onClick={() => handleNavigate('home')} className="shrink-0">
               <BrandLogo size="sm" />
             </button>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
             {userProfile ? (
               <>
-                {userProfile.role === 'admin' &&
-                  userProfile.email === ADMIN_EMAIL &&
-                  userProfile.emailVerified &&
-                  !isAdminView && (
+                {isVerifiedAdminUser && !isAdminView && (
                   <button
+                    type="button"
                     onClick={() => handleNavigate('admin_dashboard')}
-                    className="px-3 py-1.5 rounded-lg bg-[#0A1633] text-white text-xs font-semibold whitespace-nowrap"
+                    className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#0A1633] text-white text-[11px] sm:text-xs font-semibold whitespace-nowrap shrink-0"
                   >
                     {t(lang, 'adminPanel')}
                   </button>
                 )}
                 {isAdminView && (
                   <button
+                    type="button"
                     onClick={() => handleNavigate('dashboard')}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold whitespace-nowrap"
+                    className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-slate-300 text-[11px] sm:text-xs font-semibold whitespace-nowrap shrink-0"
                   >
                     {t(lang, 'studentPortal')}
                   </button>
                 )}
                 <button
+                  type="button"
                   onClick={() => handleNavigate('account')}
-                  className="text-xs font-semibold text-[#0A1633] truncate max-w-[140px]"
+                  className="text-xs font-semibold text-[#0A1633] truncate max-w-[100px] sm:max-w-[160px]"
                 >
                   {userProfile.displayName}
                 </button>
               </>
             ) : (
               <button
+                type="button"
                 onClick={() => setAuthModal({ open: true, mode: 'login' })}
-                className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
+                className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold whitespace-nowrap"
               >
                 {t(lang, 'login')}
               </button>
@@ -699,16 +879,27 @@ function MainApp() {
 
         {/* Mobile Secondary Drawer */}
         {mobileDrawerOpen && (
-          <div className="lg:hidden bg-white border-b border-slate-200 px-4 py-3 grid grid-cols-2 gap-2">
+          <div className="lg:hidden bg-white border-b border-slate-200 px-3 sm:px-4 py-3 grid grid-cols-2 gap-2">
+            {userProfile && (
+              <button
+                type="button"
+                onClick={() => handleNavigate('dashboard')}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0A1633] text-xs font-semibold text-white"
+              >
+                <LayoutDashboard className="w-4 h-4 shrink-0" />
+                <span className="truncate">{t(lang, 'dashboard')}</span>
+              </button>
+            )}
             {desktopNavItems.map((item) => {
               const Icon = item.icon;
               return (
                 <button
+                  type="button"
                   key={item.id}
                   onClick={() => handleNavigate(item.id)}
                   className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#F4F6FA] text-xs font-semibold text-[#0A1633]"
                 >
-                  <Icon className="w-4 h-4 text-[#1D4ED8]" />
+                  <Icon className="w-4 h-4 text-[#1D4ED8] shrink-0" />
                   <span className="truncate">{item.label}</span>
                 </button>
               );
@@ -716,20 +907,47 @@ function MainApp() {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        {dataError && (
+          <div className="bg-red-50 border-b border-red-200 px-4 py-2.5 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{dataError}</span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSyncEpoch((e) => e + 1)}
+                className="px-2.5 py-1 rounded bg-red-700 text-white font-semibold"
+              >
+                {lang === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDataError('')}
+                className="px-2 py-1 text-red-700 hover:underline font-semibold"
+              >
+                {lang === 'bn' ? 'বন্ধ করুন' : 'Dismiss'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0">
           {activeView === 'all_courses' && (
             <div className="space-y-6">
               <div>
                 <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'navAllCourses')}</h1>
                 <div className="flex items-center gap-1.5 overflow-x-auto py-3">
                   <button
+                    type="button"
                     onClick={() => setClassFilter('all')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${classFilter === 'all' ? 'bg-[#0A1633] text-white' : 'bg-white border border-slate-200'}`}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${classFilter === 'all' ? 'bg-[#0A1633] text-white' : 'bg-white border border-slate-200'}`}
                   >
                     {lang === 'bn' ? 'সকল শ্রেণি' : 'All'}
                   </button>
                   {CLASS_LEVELS.map((cls) => (
                     <button
+                      type="button"
                       key={cls}
                       onClick={() => setClassFilter(cls)}
                       className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${classFilter === cls ? 'bg-[#0A1633] text-white' : 'bg-white border border-slate-200'}`}
@@ -739,51 +957,67 @@ function MainApp() {
                   ))}
                 </div>
               </div>
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                {courses
-                  .filter((c) => c.isPublished && (classFilter === 'all' || c.classLevel === classFilter))
-                  .map((c) => (
-                    <CourseCard
-                      key={c.id}
-                      course={c}
-                      lang={lang}
-                      isEnrolled={enrolledCourseIds.has(c.id)}
-                      onSelect={handleSelectCourse}
-                    />
-                  ))}
-              </div>
+              {catalogLoading && courses.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                  {t(lang, 'loading')}
+                </div>
+              ) : courses.filter((c) => c.isPublished && (classFilter === 'all' || c.classLevel === classFilter)).length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                  {t(lang, 'noCoursesFound')}
+                </div>
+              ) : (
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {courses
+                    .filter((c) => c.isPublished && (classFilter === 'all' || c.classLevel === classFilter))
+                    .map((c) => (
+                      <CourseCard
+                        key={c.id}
+                        course={c}
+                        lang={lang}
+                        isEnrolled={enrolledCourseIds.has(c.id)}
+                        onSelect={handleSelectCourse}
+                      />
+                    ))}
+                </div>
+              )}
             </div>
           )}
 
           {activeView === 'free_classes' && (
             <div className="space-y-6">
               <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'navFreeClasses')}</h1>
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                {courses
-                  .filter((c) => c.isPublished && c.isFree)
-                  .map((c) => (
-                    <CourseCard
-                      key={c.id}
-                      course={c}
-                      lang={lang}
-                      isEnrolled={enrolledCourseIds.has(c.id)}
-                      onSelect={handleSelectCourse}
-                    />
-                  ))}
-              </div>
+              {courses.filter((c) => c.isPublished && c.isFree).length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                  {catalogLoading ? t(lang, 'loading') : t(lang, 'noCoursesFound')}
+                </div>
+              ) : (
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {courses
+                    .filter((c) => c.isPublished && c.isFree)
+                    .map((c) => (
+                      <CourseCard
+                        key={c.id}
+                        course={c}
+                        lang={lang}
+                        isEnrolled={enrolledCourseIds.has(c.id)}
+                        onSelect={handleSelectCourse}
+                      />
+                    ))}
+                </div>
+              )}
             </div>
           )}
 
-          {activeView === 'course_detail' && selectedCourse && (
+          {activeView === 'course_detail' && resolvedSelectedCourse && (
             <CourseDetailView
-              course={selectedCourse}
+              course={resolvedSelectedCourse}
               chapters={chapters}
               lessons={lessons}
               materials={materials}
               recordings={recordings}
               progressList={progressList}
               enrollment={enrollments.find(
-                (e) => e.userId === userProfile?.uid && e.courseId === selectedCourse.id,
+                (e) => e.userId === userProfile?.uid && e.courseId === resolvedSelectedCourse.id,
               )}
               user={userProfile}
               lang={lang}
@@ -802,7 +1036,7 @@ function MainApp() {
               lessons={lessons}
               enrollments={enrollments}
               progressList={progressList}
-              liveClasses={liveClasses}
+              liveClasses={sortedLiveClasses}
               recordings={recordings}
               notifications={notifications}
               doubts={doubts}
@@ -810,6 +1044,7 @@ function MainApp() {
               payments={payments}
               mode={activeView}
               onSelectCourse={handleSelectCourse}
+              onJoinLiveClass={handleJoinLiveClass}
               onNavigate={handleNavigate}
             />
           )}
@@ -817,30 +1052,49 @@ function MainApp() {
           {activeView === 'live_classes' && userProfile && (
             <div className="space-y-6">
               <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'navLiveClasses')}</h1>
-              {liveClasses.length === 0 ? (
+              {sortedLiveClasses.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
                   {lang === 'bn' ? 'কোনো লাইভ ক্লাস নির্ধারিত নেই।' : 'No live classes scheduled right now.'}
                 </div>
               ) : (
                 <div className="grid sm:grid-cols-2 gap-4">
-                  {liveClasses.map((lc) => (
+                  {sortedLiveClasses.map((lc) => (
                     <div key={lc.id} className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
                       <div>
-                        <div className="text-xs font-semibold text-[#1D4ED8] mb-1">
-                          {courses.find((c) => c.id === lc.courseId)?.title || lc.courseId} · {lc.status.toUpperCase()}
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold mb-1">
+                          <span className="text-[#1D4ED8] truncate">
+                            {courses.find((c) => c.id === lc.courseId)?.title || lc.courseId}
+                          </span>
+                          <span
+                            className={`shrink-0 px-2 py-0.5 rounded text-[11px] font-bold ${
+                              lc.status === 'live'
+                                ? 'bg-red-100 text-red-700'
+                                : lc.status === 'ended'
+                                  ? 'bg-slate-100 text-slate-600'
+                                  : 'bg-blue-50 text-[#1D4ED8]'
+                            }`}
+                          >
+                            {lc.status === 'live'
+                              ? 'LIVE NOW'
+                              : lc.status === 'ended'
+                                ? lang === 'bn'
+                                  ? 'সমাপ্ত'
+                                  : 'ENDED'
+                                : lang === 'bn'
+                                  ? 'নির্ধারিত'
+                                  : 'SCHEDULED'}
+                          </span>
                         </div>
                         <h3 className="text-base font-bold text-[#0A1633]">
                           {lang === 'bn' && lc.titleBn ? lc.titleBn : lc.title}
                         </h3>
                         <p className="text-xs text-slate-500 mt-1 font-mono-num">
-                          {new Date(lc.scheduledAt).toLocaleString()}
+                          {formatSafeDateTime(lc.scheduledAt, lang)}
                         </p>
                       </div>
                       <button
-                        onClick={() => {
-                          setActiveLiveClass(lc);
-                          setActiveView('live_classroom');
-                        }}
+                        type="button"
+                        onClick={() => handleJoinLiveClass(lc)}
                         className="w-full py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold"
                       >
                         {t(lang, 'joinLive')}
@@ -852,14 +1106,14 @@ function MainApp() {
             </div>
           )}
 
-          {activeView === 'live_classroom' && activeLiveClass && userProfile && (
+          {activeView === 'live_classroom' && resolvedActiveLiveClass && userProfile && (
             <LiveClassroomView
-              liveClass={activeLiveClass}
-              course={courses.find((c) => c.id === activeLiveClass.courseId)}
-              chapters={chapters.filter((ch) => ch.courseId === activeLiveClass.courseId)}
-              lessons={lessons.filter((l) => l.courseId === activeLiveClass.courseId)}
+              liveClass={resolvedActiveLiveClass}
+              course={courses.find((c) => c.id === resolvedActiveLiveClass.courseId)}
+              chapters={chapters.filter((ch) => ch.courseId === resolvedActiveLiveClass.courseId)}
+              lessons={lessons.filter((l) => l.courseId === resolvedActiveLiveClass.courseId)}
               user={userProfile}
-              isEnrolled={enrolledCourseIds.has(activeLiveClass.courseId)}
+              isEnrolled={enrolledCourseIds.has(resolvedActiveLiveClass.courseId)}
               lang={lang}
               onExit={() => handleNavigate(isVerifiedAdminUser ? 'admin_live_classes' : 'live_classes')}
             />
@@ -923,7 +1177,7 @@ function MainApp() {
               lessons={lessons}
               enrollments={enrollments}
               payments={payments}
-              liveClasses={liveClasses}
+              liveClasses={sortedLiveClasses}
               recordings={recordings}
               doubts={doubts}
               materials={materials}
@@ -931,10 +1185,7 @@ function MainApp() {
               announcements={announcements}
               students={students}
               settings={settings}
-              onEnterLiveClass={(lc) => {
-                setActiveLiveClass(lc);
-                setActiveView('live_classroom');
-              }}
+              onEnterLiveClass={handleJoinLiveClass}
             />
           )}
         </main>

@@ -302,6 +302,7 @@ export function StudentAccountView({
   const [classLevel, setClassLevel] = useState(user.classLevel || 'Class 10');
   const [phone, setPhone] = useState(user.phone || '');
   const [saving, setSaving] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const [msg, setMsg] = useState('');
 
   const handleSave = async (e: React.FormEvent) => {
@@ -325,20 +326,42 @@ export function StudentAccountView({
   };
 
   const handleResendVerify = async () => {
-    if (!auth.currentUser) return;
-    await sendEmailVerification(auth.currentUser);
-    setMsg(lang === 'bn' ? 'ভেরিফিকেশন ইমেইল পাঠানো হয়েছে।' : 'Verification email sent.');
+    if (!auth.currentUser || verifyBusy) return;
+    setVerifyBusy(true);
+    setMsg('');
+    try {
+      await sendEmailVerification(auth.currentUser);
+      setMsg(lang === 'bn' ? 'ভেরিফিকেশন ইমেইল পাঠানো হয়েছে।' : 'Verification email sent.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifyBusy(false);
+    }
   };
 
   const handleRefreshVerify = async () => {
-    if (!auth.currentUser) return;
-    await reload(auth.currentUser);
-    if (auth.currentUser.emailVerified) {
-      await updateDoc(doc(db, 'users', user.uid), {
-        emailVerified: true,
-        updatedAt: serverTimestamp(),
-      });
-      window.location.reload();
+    if (!auth.currentUser || verifyBusy) return;
+    setVerifyBusy(true);
+    setMsg('');
+    try {
+      await reload(auth.currentUser);
+      if (auth.currentUser.emailVerified) {
+        await updateDoc(doc(db, 'users', user.uid), {
+          emailVerified: true,
+          updatedAt: serverTimestamp(),
+        });
+        window.location.reload();
+      } else {
+        setMsg(
+          lang === 'bn'
+            ? 'ইমেইল এখনো ভেরিফাই হয়নি। আপনার ইনবক্স/স্প্যাম ফোল্ডার দেখুন।'
+            : 'Email is not verified yet. Please check your inbox or spam folder.',
+        );
+      }
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifyBusy(false);
     }
   };
 
@@ -355,14 +378,18 @@ export function StudentAccountView({
           <p className="text-xs text-amber-800">{t(lang, 'verifyEmailDesc')}</p>
           <div className="flex flex-wrap gap-2">
             <button
+              type="button"
+              disabled={verifyBusy}
               onClick={handleResendVerify}
-              className="px-3.5 py-2 rounded-lg bg-amber-700 text-white text-xs font-semibold"
+              className="px-3.5 py-2 rounded-lg bg-amber-700 text-white text-xs font-semibold disabled:opacity-50"
             >
               {t(lang, 'resendVerification')}
             </button>
             <button
+              type="button"
+              disabled={verifyBusy}
               onClick={handleRefreshVerify}
-              className="px-3.5 py-2 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold"
+              className="px-3.5 py-2 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold disabled:opacity-50"
             >
               {t(lang, 'refreshStatus')}
             </button>

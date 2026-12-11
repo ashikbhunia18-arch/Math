@@ -12,7 +12,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { CheckCircle2, ImagePlus, MessageSquare, Send, Trash2 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db } from '../firebase/client';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
@@ -47,6 +47,7 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
   const [errorMsg, setErrorMsg] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [sendingReply, setSendingReply] = useState(false);
 
   const isAdmin = user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
   const courseChapters = chapters.filter((c) => c.courseId === courseId);
@@ -87,7 +88,14 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
             .map((d) => d.data() as DoubtReply)
             .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt)),
         ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'doubt_replies'),
+      (err) => {
+        console.warn('[DoubtsView] replies listener failed:', err);
+        setErrorMsg(
+          lang === 'bn'
+            ? 'উত্তরগুলো লোড করা যায়নি। দয়া করে পুনরায় চেষ্টা করুন।'
+            : 'Unable to load replies right now. Please try again.',
+        );
+      },
     );
     return unsub;
   }, [selectedDoubt, user.uid]);
@@ -152,8 +160,10 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
 
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDoubt || !replyText.trim()) return;
+    if (!selectedDoubt || !replyText.trim() || sendingReply) return;
     const replyId = `drep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setSendingReply(true);
+    setErrorMsg('');
     try {
       await setDoc(doc(db, 'doubt_replies', replyId), {
         id: replyId,
@@ -167,7 +177,15 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
       });
       setReplyText('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `doubt_replies/${replyId}`);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : lang === 'bn'
+            ? 'উত্তর পাঠানো যায়নি।'
+            : 'Failed to send reply.',
+      );
+    } finally {
+      setSendingReply(false);
     }
   };
 
@@ -444,7 +462,11 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
                           placeholder={lang === 'bn' ? 'উত্তরে লিখুন...' : 'Reply to answer...'}
                           className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs"
                         />
-                        <button type="submit" className="px-3 py-2 rounded-lg bg-[#1D4ED8] text-white">
+                        <button
+                          type="submit"
+                          disabled={sendingReply || !replyText.trim()}
+                          className="px-3 py-2 rounded-lg bg-[#1D4ED8] text-white disabled:opacity-50"
+                        >
                           <Send className="w-3.5 h-3.5" />
                         </button>
                       </form>
