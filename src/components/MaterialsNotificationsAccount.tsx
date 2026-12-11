@@ -12,7 +12,8 @@ import {
   User,
   Video,
 } from 'lucide-react';
-import { apiFetch, auth, db } from '../firebase/client';
+import { auth, db } from '../firebase/client';
+import { resolvePlayableMediaUrl } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -57,31 +58,20 @@ export function StudyMaterialsView({
       );
       return;
     }
-    try {
-      const mediaId = mat.fileUrl.split('/').pop() || '';
-      const enr = enrollments.find((e) => e.userId === user.uid && e.courseId === mat.courseId);
-      const resp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mediaId,
-          courseId: mat.courseId,
-          isFreePreview: mat.isFree,
-          courseIsFree: Boolean(course?.isFree),
-          verificationProof: enr?.verificationProof || '',
-          paymentId: enr?.paymentId || '',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Access denied');
-      const a = document.createElement('a');
-      a.href = data.streamUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.click();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+    const directUrl = resolvePlayableMediaUrl(mat.fileUrl);
+    if (!directUrl) {
+      setErr(
+        lang === 'bn'
+          ? 'এই স্টাডি ম্যাটেরিয়ালের ডাইরেক্ট লিংক পাওয়া যায়নি। অ্যাডমিনকে নতুন করে আপলোড করতে বলুন।'
+          : 'Direct file URL unavailable. Please ask Admin to update this material URL.',
+      );
+      return;
     }
+    const a = document.createElement('a');
+    a.href = directUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.click();
   };
 
   return (
@@ -161,28 +151,17 @@ export function RecordedClassesView({
       setErr(lang === 'bn' ? 'এই রেকর্ডিং দেখতে কোর্সে এনরোল করুন।' : 'Enroll in the course to watch this recording.');
       return;
     }
-    try {
-      const mediaId = (rec.storagePath || '').split('/').pop() || rec.id;
-      const enr = enrollments.find((e) => e.userId === user.uid && e.courseId === rec.courseId);
-      const resp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mediaId,
-          courseId: rec.courseId,
-          isFreePreview: false,
-          courseIsFree: Boolean(course?.isFree),
-          verificationProof: enr?.verificationProof || '',
-          paymentId: enr?.paymentId || '',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Recording playback failed');
-      setActiveRec(rec);
-      setStreamUrl(data.streamUrl);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+    const directUrl = resolvePlayableMediaUrl(rec.storagePath);
+    if (!directUrl) {
+      setErr(
+        lang === 'bn'
+          ? 'এই রেকর্ডিংয়ের ডাইরেক্ট ভিডিও লিংক পাওয়া যায়নি। অ্যাডমিনকে নতুন লিংক যোগ করতে বলুন।'
+          : 'Direct recording URL unavailable. Please ask Admin to update the recording URL.',
+      );
+      return;
     }
+    setActiveRec(rec);
+    setStreamUrl(directUrl);
   };
 
   return (

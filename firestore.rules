@@ -123,11 +123,11 @@ service cloud.firestore {
         && isOptNum(data, 'durationSeconds', 0)
         && data.isFreePreview is bool
         && isOptBool(data, 'isPublished')
-        && data.videoStoragePath is string && data.videoStoragePath.size() >= 1 && data.videoStoragePath.size() <= 500
+        && data.videoStoragePath is string && data.videoStoragePath.size() >= 1 && data.videoStoragePath.size() <= 1000
         && isOptString(data, 'videoMimeType', 80)
         && isOptString(data, 'videoFileName', 200)
         && isOptNum(data, 'videoSizeBytes', 0)
-        && isOptString(data, 'thumbnailUrl', 500)
+        && isOptString(data, 'thumbnailUrl', 1000)
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -171,7 +171,7 @@ service cloud.firestore {
 
     function isValidLiveClass(data) {
       return data.keys().hasAll(['id', 'courseId', 'chapterId', 'title', 'scheduledAt', 'status', 'roomName', 'recordingStatus', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'courseId', 'chapterId', 'title', 'titleBn', 'teacherName', 'scheduledAt', 'status', 'roomName', 'egressId', 'recordingStatus', 'isScreenSharing', 'startedAt', 'endedAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'courseId', 'chapterId', 'title', 'titleBn', 'teacherName', 'scheduledAt', 'status', 'roomName', 'egressId', 'recordingStatus', 'isScreenSharing', 'hostMutedAll', 'startedAt', 'endedAt', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.courseId)
         && isValidId(data.chapterId)
@@ -184,6 +184,7 @@ service cloud.firestore {
         && isOptString(data, 'egressId', 128)
         && data.recordingStatus in ['idle', 'recording', 'processing', 'completed', 'failed']
         && isOptBool(data, 'isScreenSharing')
+        && isOptBool(data, 'hostMutedAll')
         && isOptString(data, 'startedAt', 64)
         && isOptString(data, 'endedAt', 64)
         && isValidId(data.createdBy)
@@ -202,7 +203,7 @@ service cloud.firestore {
         && isOptString(data, 'titleBn', 200)
         && data.status in ['recording', 'processing', 'completed', 'failed']
         && data.isPublished is bool
-        && isOptString(data, 'storagePath', 500)
+        && isOptString(data, 'storagePath', 1000)
         && isOptNum(data, 'durationSeconds', 0)
         && isOptNum(data, 'fileSizeBytes', 0)
         && isOptString(data, 'egressId', 128)
@@ -221,7 +222,7 @@ service cloud.firestore {
         && isValidId(data.chapterId)
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
         && data.questionText is string && data.questionText.size() >= 2 && data.questionText.size() <= 3000
-        && isOptString(data, 'imageUrl', 500)
+        && isOptString(data, 'imageUrl', 1000)
         && data.status in ['open', 'answered', 'resolved']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -237,7 +238,7 @@ service cloud.firestore {
         && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120
         && data.senderRole in ['student', 'admin']
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 3000
-        && isOptString(data, 'solutionImageUrl', 500)
+        && isOptString(data, 'solutionImageUrl', 1000)
         && data.createdAt is timestamp;
     }
 
@@ -251,7 +252,7 @@ service cloud.firestore {
         && data.category in ['Payment Problem', 'Login Problem', 'Course Access', 'Video Problem', 'Technical Problem', 'Other']
         && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 180
         && data.description is string && data.description.size() >= 2 && data.description.size() <= 3000
-        && isOptString(data, 'imageUrl', 500)
+        && isOptString(data, 'imageUrl', 1000)
         && data.status in ['open', 'in_progress', 'closed']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -279,7 +280,7 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
         && isOptString(data, 'titleBn', 200)
         && data.materialType in ['pdf_note', 'chapter_note', 'practice_sheet', 'worksheet', 'image_resource']
-        && data.fileUrl is string && data.fileUrl.size() >= 1 && data.fileUrl.size() <= 500
+        && data.fileUrl is string && data.fileUrl.size() >= 1 && data.fileUrl.size() <= 1000
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
         && data.isFree is bool
         && isValidId(data.createdBy)

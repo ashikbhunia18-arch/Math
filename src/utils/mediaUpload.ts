@@ -1,4 +1,5 @@
-import { apiFetch, auth } from '../firebase/client';
+import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { auth, storage } from '../firebase/client';
 
 export interface UploadedMediaResult {
   mediaId: string;
@@ -8,134 +9,150 @@ export interface UploadedMediaResult {
   sizeBytes: number;
 }
 
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks — safely below Cloud Run 32 MB request limit
+export function isYouTubeUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('youtube.com') ||
+    lower.includes('youtu.be') ||
+    lower.includes('youtube-nocookie.com')
+  );
+}
 
-function sendChunkXhr(
-  url: string,
-  token: string,
-  payload: Blob,
-  headers: Record<string, string>,
-  onBytesProgress: (loaded: number) => void,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    for (const [key, val] of Object.entries(headers)) {
-      xhr.setRequestHeader(key, val);
+export function validateDirectMediaUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Please enter a valid video or file URL.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Please enter a valid http:// or https:// URL.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('URL must start with https:// or http://.');
+  }
+  if (isYouTubeUrl(trimmed)) {
+    throw new Error('YouTube links are not permitted on NEXT STEP. Use a direct MP4/WebM/HLS or Firebase Storage URL.');
+  }
+  return trimmed;
+}
+
+export function resolvePlayableMediaUrl(pathOrUrl?: string): string {
+  if (!pathOrUrl) return '';
+  const trimmed = pathOrUrl.trim();
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('data:')
+  ) {
+    if (isYouTubeUrl(trimmed)) return '';
+    return trimmed;
+  }
+  // Legacy /api/media/stream/* paths cannot be served without a custom backend
+  return '';
+}
+
+export async function deleteStorageMediaIfApplicable(storagePath?: string): Promise<void> {
+  if (!storagePath) return;
+  try {
+    const isFirebaseUrl = storagePath.includes('firebasestorage.googleapis.com');
+    const isBucketPath =
+      storagePath.startsWith('courses/') ||
+      storagePath.startsWith('recordings/') ||
+      storagePath.startsWith('materials/') ||
+      storagePath.startsWith('uploads/');
+    if (isFirebaseUrl || isBucketPath) {
+      await deleteObject(ref(storage, storagePath));
     }
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        onBytesProgress(ev.loaded);
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(xhr.responseText);
-      } else {
-        try {
-          const parsed = JSON.parse(xhr.responseText) as { error?: string };
-          reject(new Error(parsed.error || `Upload failed (HTTP ${xhr.status})`));
-        } catch {
-          reject(new Error(`Upload failed (HTTP ${xhr.status})`));
-        }
-      }
-    };
-    xhr.onerror = () => reject(new Error('Network error during file upload.'));
-    xhr.send(payload);
-  });
+  } catch {
+    // Ignore missing object or external CDN URLs
+  }
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function sanitizeSegment(raw: string): string {
+  return (raw || 'general').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
 }
 
 export async function uploadMediaWithProgress(
-  file: File,
-  kind: 'video' | 'material' | 'image',
+  file: File | Blob,
+  kind: 'video' | 'recording' | 'material' | 'image',
   courseId: string,
-  chapterId: string,
-  isFree: boolean,
+  _chapterId: string,
+  _isFree: boolean,
   onProgress: (pct: number) => void,
+  customFileName?: string,
 ): Promise<UploadedMediaResult> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Please sign in first before uploading files.');
   }
-  const token = await user.getIdToken();
+
+  const rawName = customFileName || (file instanceof File ? file.name : `${kind}_${Date.now()}.webm`);
+  const safeName = sanitizeSegment(rawName);
+  const safeCourse = sanitizeSegment(courseId);
+  const mediaId = `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
   const mimeType =
     file.type ||
-    (kind === 'video' ? 'video/mp4' : kind === 'material' ? 'application/pdf' : 'image/png');
+    (kind === 'video'
+      ? 'video/mp4'
+      : kind === 'recording'
+        ? 'video/webm'
+        : kind === 'material'
+          ? 'application/pdf'
+          : 'image/png');
 
-  if (file.size <= CHUNK_SIZE_BYTES) {
-    const rawResp = await sendChunkXhr(
-      '/api/media/upload',
-      token,
-      file,
-      {
-        'Content-Type': 'application/octet-stream',
-        'x-media-kind': kind,
-        'x-file-name': encodeURIComponent(file.name),
-        'x-mime-type': mimeType,
-        'x-course-id': courseId || 'general',
-        'x-chapter-id': chapterId || 'general',
-        'x-is-free': String(isFree),
+  // Paths align strictly with /storage.rules
+  const objectPath =
+    kind === 'video'
+      ? `courses/${safeCourse}/videos/${mediaId}_${safeName}`
+      : kind === 'recording'
+        ? `recordings/${safeCourse}/${mediaId}_${safeName}`
+        : kind === 'material'
+          ? `materials/${safeCourse}/${mediaId}_${safeName}`
+          : `uploads/${user.uid}/${mediaId}_${safeName}`;
+
+  const storageRef = ref(storage, objectPath);
+  const task = uploadBytesResumable(storageRef, file, { contentType: mimeType });
+
+  const downloadUrl = await new Promise<string>((resolve, reject) => {
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          onProgress(Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100)));
+        }
       },
-      (loaded) => {
-        if (file.size > 0) {
-          onProgress(Math.min(100, Math.round((loaded / file.size) * 100)));
+      (err) => {
+        reject(new Error(err.message || 'Firebase Storage upload failed.'));
+      },
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          onProgress(100);
+          resolve(url);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Failed to resolve download URL.'));
         }
       },
     );
-    onProgress(100);
-    return JSON.parse(rawResp) as UploadedMediaResult;
-  }
-
-  // Multi-chunk upload for large videos / files
-  const initResp = await apiFetch('/api/media/upload-init', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      kind,
-      fileName: file.name,
-      mimeType,
-      courseId: courseId || 'general',
-      chapterId: chapterId || 'general',
-      isFree,
-      totalBytes: file.size,
-    }),
   });
-  const initData = (await initResp.json()) as { uploadId?: string; error?: string };
-  if (!initResp.ok || !initData.uploadId) {
-    throw new Error(initData.error || 'Could not initialize chunked upload.');
-  }
 
-  const uploadId = initData.uploadId;
-  let offset = 0;
-
-  while (offset < file.size) {
-    const freshToken = await user.getIdToken();
-    const sliceEnd = Math.min(file.size, offset + CHUNK_SIZE_BYTES);
-    const chunk = file.slice(offset, sliceEnd);
-    const currentOffset = offset;
-
-    await sendChunkXhr(
-      `/api/media/upload-chunk/${encodeURIComponent(uploadId)}`,
-      freshToken,
-      chunk,
-      { 'Content-Type': 'application/octet-stream' },
-      (chunkLoaded) => {
-        const totalLoaded = currentOffset + chunkLoaded;
-        onProgress(Math.min(99, Math.round((totalLoaded / file.size) * 100)));
-      },
-    );
-    offset = sliceEnd;
-    onProgress(Math.min(99, Math.round((offset / file.size) * 100)));
-  }
-
-  const compResp = await apiFetch(`/api/media/upload-complete/${encodeURIComponent(uploadId)}`, {
-    method: 'POST',
-  });
-  const compData = (await compResp.json()) as UploadedMediaResult & { error?: string };
-  if (!compResp.ok) {
-    throw new Error(compData.error || 'Failed to finalize uploaded file.');
-  }
-  onProgress(100);
-  return compData;
+  return {
+    mediaId,
+    storagePath: downloadUrl,
+    fileName: rawName,
+    mimeType,
+    sizeBytes: file.size,
+  };
 }

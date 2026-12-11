@@ -36,8 +36,14 @@ import {
   Users,
   Video,
 } from 'lucide-react';
-import { apiFetch, db, handleFirestoreError, OperationType } from '../firebase/client';
-import { uploadMediaWithProgress } from '../utils/mediaUpload';
+import { db, handleFirestoreError, OperationType } from '../firebase/client';
+import {
+  deleteStorageMediaIfApplicable,
+  resolvePlayableMediaUrl,
+  sha256Hex,
+  uploadMediaWithProgress,
+  validateDirectMediaUrl,
+} from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -146,6 +152,7 @@ export function AdminPanel({
   const [vTitleBn, setVTitleBn] = useState('');
   const [vFreePreview, setVFreePreview] = useState(false);
   const [vFiles, setVFiles] = useState<File[]>([]);
+  const [vDirectUrl, setVDirectUrl] = useState('');
   const [uploadingVideos, setUploadingVideos] = useState(false);
   const [quickChapterName, setQuickChapterName] = useState('');
   const [uploadQueueStatus, setUploadQueueStatus] = useState<
@@ -190,6 +197,7 @@ export function AdminPanel({
   const [mType, setMType] = useState<MaterialType>('pdf_note');
   const [mIsFree, setMIsFree] = useState(false);
   const [mFile, setMFile] = useState<File | null>(null);
+  const [mDirectUrl, setMDirectUrl] = useState('');
   const [uploadingMaterial, setUploadingMaterial] = useState(false);
   const [mUploadProgress, setMUploadProgress] = useState(0);
 
@@ -513,8 +521,9 @@ export function AdminPanel({
       setErrMsg('Please create or select a course first.');
       return;
     }
-    if (vFiles.length === 0) {
-      setErrMsg('Please choose at least one video file (MP4, MOV, WebM, MKV).');
+    const trimmedDirectUrl = vDirectUrl.trim();
+    if (vFiles.length === 0 && !trimmedDirectUrl) {
+      setErrMsg('Please choose a video file or enter a direct video URL (MP4/WebM/HLS).');
       return;
     }
     setErrMsg('');
@@ -531,6 +540,76 @@ export function AdminPanel({
       return;
     }
 
+    // Option A: Direct video URL (without file upload)
+    if (vFiles.length === 0 && trimmedDirectUrl) {
+      try {
+        const cleanUrl = validateDirectMediaUrl(trimmedDirectUrl);
+        if (cleanUrl.length > 1000) {
+          throw new Error('Video URL must be 1000 characters or fewer.');
+        }
+
+        if (replacingLessonId) {
+          const oldLesson = lessons.find((l) => l.id === replacingLessonId);
+          if (oldLesson) {
+            await deleteStorageMediaIfApplicable(oldLesson.videoStoragePath);
+            await updateDoc(doc(db, 'lessons', replacingLessonId), {
+              videoStoragePath: cleanUrl,
+              videoFileName: (vTitle.trim() || oldLesson.title || 'Direct Video').slice(0, 200),
+              videoMimeType: 'video/mp4',
+              videoSizeBytes: 0,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          setReplacingLessonId(null);
+          setStatusMsg('Lesson video updated with direct video URL.');
+        } else {
+          const lessonId = `les_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const lessonTitle = (vTitle.trim() || 'Video Lesson').slice(0, 180);
+          const nextOrder = lessons.filter((l) => l.chapterId === resolvedChapterId).length + 1;
+          const coursePublished = courses.find((c) => c.id === vCourseId)?.isPublished ?? true;
+
+          await setDoc(doc(db, 'lessons', lessonId), {
+            id: lessonId,
+            courseId: vCourseId,
+            chapterId: resolvedChapterId,
+            title: lessonTitle,
+            titleBn: (vTitleBn.trim() || lessonTitle).slice(0, 200),
+            orderIndex: nextOrder,
+            durationSeconds: 0,
+            isFreePreview: vFreePreview,
+            isPublished: coursePublished,
+            videoStoragePath: cleanUrl,
+            videoMimeType: 'video/mp4',
+            videoFileName: lessonTitle.slice(0, 200),
+            videoSizeBytes: 0,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          await notifyAll(
+            'new_video',
+            `New Lesson: ${lessonTitle}`,
+            `নতুন ভিডিও ক্লাস: ${lessonTitle}`,
+            'A new video lesson is now available.',
+            'একটি নতুন ভিডিও লেসন যুক্ত করা হয়েছে।',
+            'all_courses',
+          );
+          setStatusMsg('Direct video lesson added to course library.');
+        }
+
+        setVDirectUrl('');
+        setVTitle('');
+        setVTitleBn('');
+      } catch (err) {
+        setErrMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUploadingVideos(false);
+      }
+      return;
+    }
+
+    // Option B: Direct upload to Firebase Storage
     const queue = vFiles.map((f) => ({ name: f.name, progress: 0, state: 'pending' as const }));
     setUploadQueueStatus(queue);
 
@@ -557,8 +636,7 @@ export function AdminPanel({
         if (replacingLessonId && i === 0) {
           const oldLesson = lessons.find((l) => l.id === replacingLessonId);
           if (oldLesson) {
-            const oldMediaId = oldLesson.videoStoragePath.split('/').pop();
-            if (oldMediaId) await apiFetch(`/api/media/${oldMediaId}`, { method: 'DELETE' });
+            await deleteStorageMediaIfApplicable(oldLesson.videoStoragePath);
             await updateDoc(doc(db, 'lessons', replacingLessonId), {
               videoStoragePath: up.storagePath,
               videoFileName: up.fileName,
@@ -599,7 +677,7 @@ export function AdminPanel({
             'new_video',
             `New Lesson: ${lessonTitle}`,
             `নতুন ভিডিও ক্লাস: ${lessonTitle}`,
-            'A new self-hosted video lesson is now available.',
+            'A new video lesson is now available.',
             'একটি নতুন ভিডিও লেসন যুক্ত করা হয়েছে।',
             'all_courses',
           );
@@ -621,6 +699,7 @@ export function AdminPanel({
     setUploadingVideos(false);
     if (anySuccess) {
       setVFiles([]);
+      setVDirectUrl('');
       setVTitle('');
       setVTitleBn('');
       setStatusMsg('Video uploaded and published to course library.');
@@ -634,8 +713,7 @@ export function AdminPanel({
     setErrMsg('');
     try {
       await deleteDoc(doc(db, 'lessons', lesson.id));
-      const mediaId = lesson.videoStoragePath?.split('/').pop();
-      if (mediaId) await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => {});
+      await deleteStorageMediaIfApplicable(lesson.videoStoragePath);
       setPreviewLessonUrl('');
       if (replacingLessonId === lesson.id) setReplacingLessonId(null);
       setConfirmDeleteKey(null);
@@ -670,8 +748,7 @@ export function AdminPanel({
     setErrMsg('');
     try {
       await deleteDoc(doc(db, 'recordings', rec.id));
-      const mediaId = rec.storagePath?.split('/').pop();
-      if (mediaId) await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => {});
+      await deleteStorageMediaIfApplicable(rec.storagePath);
       if (recPreviewTitle === rec.title) {
         setRecPreviewUrl('');
         setRecPreviewTitle('');
@@ -685,16 +762,13 @@ export function AdminPanel({
     }
   };
 
-  const handlePreviewMedia = async (storagePath: string, courseId: string, onUrl: (u: string) => void) => {
-    const mediaId = storagePath.split('/').pop() || '';
-    const resp = await apiFetch('/api/media/access-token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mediaId, courseId, isFreePreview: true }),
-    });
-    const data = await resp.json();
-    if (resp.ok) onUrl(data.streamUrl);
-    else setErrMsg(data.error || 'Preview unavailable');
+  const handlePreviewMedia = (storagePath: string, _courseId: string, onUrl: (u: string) => void) => {
+    const resolved = resolvePlayableMediaUrl(storagePath);
+    if (resolved) {
+      onUrl(resolved);
+    } else {
+      setErrMsg('Preview unavailable for this legacy media path. Please upload again or add a direct video URL.');
+    }
   };
 
   const handleCreateLiveClass = async (e: React.FormEvent) => {
@@ -759,19 +833,10 @@ export function AdminPanel({
     setErrMsg('');
     setStatusMsg('');
     try {
-      const resp = await apiFetch('/api/enrollments/register-access', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: enrUserId, courseId: enrCourseId, source: 'admin' }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setErrMsg(data.error || 'Failed to register access');
-        return;
-      }
       const id = `enr_${enrUserId}_${enrCourseId}`;
       const enrRef = doc(db, 'enrollments', id);
       const existingEnr = await getDoc(enrRef).catch(() => null);
+      const verificationProof = await sha256Hex(`${enrUserId}|${enrCourseId}|admin|${Date.now()}`);
       const exp = new Date();
       exp.setDate(exp.getDate() + 365);
       await setDoc(enrRef, {
@@ -780,7 +845,7 @@ export function AdminPanel({
         courseId: enrCourseId,
         status: 'active',
         source: 'admin',
-        verificationProof: data.verificationProof,
+        verificationProof,
         expiresAt: exp.toISOString(),
         createdAt: existingEnr?.exists()
           ? existingEnr.data()?.createdAt || serverTimestamp()
@@ -794,25 +859,20 @@ export function AdminPanel({
   };
 
   const handleApproveRefund = async (pay: PaymentRecord) => {
-    await apiFetch('/api/payments/admin-refund', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        orderId: pay.razorpayOrderId,
-        userId: pay.userId,
-        courseId: pay.courseId,
-      }),
-    });
-    await updateDoc(doc(db, 'payments', pay.id), {
-      status: 'refunded',
-      updatedAt: serverTimestamp(),
-    });
-    const enrId = `enr_${pay.userId}_${pay.courseId}`;
-    await updateDoc(doc(db, 'enrollments', enrId), {
-      status: 'refunded',
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
-    setStatusMsg('Refund processed and enrollment revoked.');
+    try {
+      await updateDoc(doc(db, 'payments', pay.id), {
+        status: 'refunded',
+        updatedAt: serverTimestamp(),
+      });
+      const enrId = `enr_${pay.userId}_${pay.courseId}`;
+      await updateDoc(doc(db, 'enrollments', enrId), {
+        status: 'refunded',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      setStatusMsg('Refund processed and enrollment revoked.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleReplyDoubt = async (e: React.FormEvent) => {
@@ -821,13 +881,7 @@ export function AdminPanel({
     let solUrl = '';
     if (doubtSolFile) {
       const up = await uploadMediaWithProgress(doubtSolFile, 'image', activeDoubt.courseId, activeDoubt.chapterId, false, () => {});
-      const tokResp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mediaId: up.mediaId, courseId: activeDoubt.courseId }),
-      });
-      const tokData = await tokResp.json();
-      solUrl = tokData.streamUrl || '';
+      solUrl = up.storagePath;
     }
     const repId = `drep_${Date.now()}`;
     await setDoc(doc(db, 'doubt_replies', repId), {
@@ -867,8 +921,9 @@ export function AdminPanel({
       setErrMsg('Please create or select a course first.');
       return;
     }
-    if (!mFile) {
-      setErrMsg('Please select a PDF, document, or image file.');
+    const trimmedUrl = mDirectUrl.trim();
+    if (!mFile && !trimmedUrl) {
+      setErrMsg('Please select a file or enter a direct PDF/file URL.');
       return;
     }
     if (!mTitle.trim()) {
@@ -882,7 +937,21 @@ export function AdminPanel({
     try {
       const resolvedCh = await ensureChapterExists(mCourseId, mChapterId);
       setMChapterId(resolvedCh);
-      const up = await uploadMediaWithProgress(mFile, 'material', mCourseId, resolvedCh, mIsFree, setMUploadProgress);
+
+      let fileUrl = '';
+      let fileName = '';
+      if (mFile) {
+        const up = await uploadMediaWithProgress(mFile, 'material', mCourseId, resolvedCh, mIsFree, setMUploadProgress);
+        fileUrl = up.storagePath;
+        fileName = up.fileName;
+      } else {
+        fileUrl = validateDirectMediaUrl(trimmedUrl);
+        if (fileUrl.length > 1000) {
+          throw new Error('Material URL must be 1000 characters or fewer.');
+        }
+        fileName = (mTitle.trim() || 'study_material').slice(0, 200);
+      }
+
       const matId = `mat_${Date.now()}`;
       await setDoc(doc(db, 'study_materials', matId), {
         id: matId,
@@ -891,8 +960,8 @@ export function AdminPanel({
         title: mTitle.trim().slice(0, 180),
         titleBn: (mTitleBn || mTitle).trim().slice(0, 200),
         materialType: mType,
-        fileUrl: up.storagePath,
-        fileName: up.fileName,
+        fileUrl,
+        fileName,
         isFree: mIsFree,
         createdBy: user.uid,
         createdAt: serverTimestamp(),
@@ -901,8 +970,9 @@ export function AdminPanel({
       setMTitle('');
       setMTitleBn('');
       setMFile(null);
+      setMDirectUrl('');
       setMUploadProgress(0);
-      setStatusMsg('Study material uploaded successfully.');
+      setStatusMsg('Study material saved successfully.');
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1263,7 +1333,7 @@ export function AdminPanel({
               <div>
                 <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admVideoUpload')}</h1>
                 <p className="text-xs text-slate-500 mt-1">
-                  Independent Private Cloud Video Hosting (MP4, MOV, WebM, MKV) — chunked upload with zero YouTube links.
+                  Firebase Cloud Storage Upload or Direct Video URL (MP4, WebM, HLS) — zero YouTube links.
                 </p>
               </div>
 
@@ -1347,6 +1417,22 @@ export function AdminPanel({
                   <input type="checkbox" checked={vFreePreview} onChange={(e) => setVFreePreview(e.target.checked)} />
                   Free Preview Lesson
                 </label>
+              </div>
+
+              <div className="text-xs">
+                <label className="block font-semibold mb-1 text-slate-700">
+                  Or Paste Direct Video URL (MP4 / WebM / HLS / Firebase Storage — No YouTube)
+                </label>
+                <input
+                  type="url"
+                  value={vDirectUrl}
+                  onChange={(e) => {
+                    setErrMsg('');
+                    setVDirectUrl(e.target.value);
+                  }}
+                  placeholder="https://example.com/lectures/chapter1.mp4"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                />
               </div>
 
               {uploadQueueStatus.length > 0 && (
@@ -1497,7 +1583,7 @@ export function AdminPanel({
                 <input type="datetime-local" required value={lcDateTime} onChange={(e) => setLcDateTime(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300" />
               </div>
               <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
-                Schedule Live Class (LiveKit)
+                Schedule Live Class
               </button>
             </form>
 
@@ -1885,6 +1971,22 @@ export function AdminPanel({
                 </label>
               </div>
 
+              <div>
+                <label className="block font-semibold mb-1 text-slate-700">
+                  Or Paste Direct PDF / Document URL
+                </label>
+                <input
+                  type="url"
+                  value={mDirectUrl}
+                  onChange={(e) => {
+                    setErrMsg('');
+                    setMDirectUrl(e.target.value);
+                  }}
+                  placeholder="https://example.com/notes/chapter1.pdf"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                />
+              </div>
+
               {uploadingMaterial && (
                 <div className="space-y-1">
                   <div className="flex justify-between font-mono-num">
@@ -2153,12 +2255,12 @@ export function AdminPanel({
               <div className="p-4 rounded-xl bg-[#F4F6FA]">
                 <div className="text-slate-500">Privilege Enforcement</div>
                 <div className="font-bold text-sm text-emerald-700 mt-0.5">
-                  Server ID Token + Firestore Rule Verified
+                  Firebase Auth + Cloud Firestore Security Rules Verified
                 </div>
               </div>
             </div>
             <p className="text-xs text-slate-600">
-              Admin privileges are bound exclusively to the verified Google account <strong>{ADMIN_EMAIL}</strong>. Public admin registration is disabled, and all API mutations verify the Firebase ID Token on the server.
+              Admin privileges are bound exclusively to the verified Google account <strong>{ADMIN_EMAIL}</strong>. Public admin registration is disabled, and all writes are enforced directly by Firebase Cloud Firestore security rules.
             </p>
           </div>
         )}

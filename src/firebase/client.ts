@@ -75,12 +75,3 @@ export async function testConnection(): Promise<void> {
 
 testConnection();
 
-export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  const user = auth.currentUser;
-  const headers = new Headers(init.headers || {});
-  if (user) {
-    const token = await user.getIdToken();
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-  return fetch(input, { ...init, headers });
-}

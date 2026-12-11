@@ -46,7 +46,7 @@ import {
 } from './components/MaterialsNotificationsAccount';
 import { StudentDashboard } from './components/StudentDashboard';
 import { SupportView } from './components/SupportView';
-import { apiFetch, auth, db, handleFirestoreError, OperationType } from './firebase/client';
+import { auth, db, handleFirestoreError, OperationType } from './firebase/client';
 import { t } from './i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -137,7 +137,7 @@ function MainApp() {
     }
   }, []);
 
-  // Auth Readiness Gate + Server-side Admin role verification
+  // Auth Readiness Gate + Admin role verification directly via Firebase Auth
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
@@ -146,22 +146,9 @@ function MainApp() {
         return;
       }
 
-      let verifiedRole: 'student' | 'admin' = 'student';
-      let verifiedEmailFlag = fbUser.emailVerified;
-      try {
-        const resp = await apiFetch('/api/auth/verify-role');
-        if (resp.ok) {
-          const data = (await resp.json()) as {
-            role: 'student' | 'admin';
-            emailVerified: boolean;
-          };
-          verifiedRole = data.role;
-          verifiedEmailFlag = data.emailVerified;
-        }
-      } catch {
-        verifiedRole =
-          fbUser.email === ADMIN_EMAIL && fbUser.emailVerified ? 'admin' : 'student';
-      }
+      const verifiedEmailFlag = fbUser.emailVerified;
+      const verifiedRole: 'student' | 'admin' =
+        fbUser.email === ADMIN_EMAIL && fbUser.emailVerified ? 'admin' : 'student';
 
       const userRef = doc(db, 'users', fbUser.uid);
       try {

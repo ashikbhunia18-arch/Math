@@ -10,7 +10,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { CheckCircle2, ImagePlus, MessageSquare, Send } from 'lucide-react';
-import { apiFetch, db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db, handleFirestoreError, OperationType } from '../firebase/client';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
@@ -95,14 +95,7 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
       false,
       setUploadPct,
     );
-    // Request signed URL for immediate display
-    const tokResp = await apiFetch('/api/media/access-token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mediaId: data.mediaId, courseId: courseId || 'general' }),
-    });
-    const tokData = await tokResp.json();
-    return tokData.streamUrl || data.storagePath;
+    return data.storagePath;
   };
 
   const handleSubmitDoubt = async (e: React.FormEvent) => {

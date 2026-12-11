@@ -11,7 +11,8 @@ import {
   ShieldCheck,
   Video,
 } from 'lucide-react';
-import { apiFetch, db } from '../firebase/client';
+import { db } from '../firebase/client';
+import { resolvePlayableMediaUrl } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -110,7 +111,7 @@ export function CourseDetailView({
     };
   }, [activeLesson, activeRecording]);
 
-  const requestVideoStream = async (lesson: Lesson) => {
+  const requestVideoStream = (lesson: Lesson) => {
     if (!user) {
       onRequireAuth();
       return;
@@ -121,34 +122,22 @@ export function CourseDetailView({
     }
     setActiveRecording(null);
     setActiveLesson(lesson);
-    setStreamUrl('');
     setStreamError('');
-    setLoadingStream(true);
-    try {
-      const mediaId = lesson.videoStoragePath.split('/').pop() || '';
-      const resp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mediaId,
-          courseId: course.id,
-          isFreePreview: lesson.isFreePreview,
-          courseIsFree: course.isFree,
-          verificationProof: enrollment?.verificationProof || '',
-          paymentId: enrollment?.paymentId || '',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Unable to authorize video stream.');
-      setStreamUrl(data.streamUrl);
-    } catch (err) {
-      setStreamError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingStream(false);
+    setLoadingStream(false);
+    const directUrl = resolvePlayableMediaUrl(lesson.videoStoragePath);
+    if (!directUrl) {
+      setStreamUrl('');
+      setStreamError(
+        lang === 'bn'
+          ? 'এই ভিডিওটির ডাইরেক্ট লিংক পাওয়া যায়নি। অ্যাডমিনকে ডাইরেক্ট ভিডিও URL যোগ করতে বলুন।'
+          : 'Direct video URL unavailable. Please update this lesson with a direct video URL.',
+      );
+      return;
     }
+    setStreamUrl(directUrl);
   };
 
-  const requestRecordingStream = async (rec: Recording) => {
+  const requestRecordingStream = (rec: Recording) => {
     if (!user) {
       onRequireAuth();
       return;
@@ -159,31 +148,19 @@ export function CourseDetailView({
     }
     setActiveLesson(null);
     setActiveRecording(rec);
-    setStreamUrl('');
     setStreamError('');
-    setLoadingStream(true);
-    try {
-      const mediaId = (rec.storagePath || '').split('/').pop() || rec.id;
-      const resp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mediaId,
-          courseId: course.id,
-          isFreePreview: false,
-          courseIsFree: course.isFree,
-          verificationProof: enrollment?.verificationProof || '',
-          paymentId: enrollment?.paymentId || '',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Unable to authorize recording stream.');
-      setStreamUrl(data.streamUrl);
-    } catch (err) {
-      setStreamError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingStream(false);
+    setLoadingStream(false);
+    const directUrl = resolvePlayableMediaUrl(rec.storagePath);
+    if (!directUrl) {
+      setStreamUrl('');
+      setStreamError(
+        lang === 'bn'
+          ? 'এই রেকর্ডিংয়ের ডাইরেক্ট ভিডিও লিংক পাওয়া যায়নি।'
+          : 'Direct recording video URL unavailable.',
+      );
+      return;
     }
+    setStreamUrl(directUrl);
   };
 
   const handleEnrollFree = async () => {
@@ -191,22 +168,14 @@ export function CourseDetailView({
       onRequireAuth();
       return;
     }
+    if (!isCourseFree) {
+      setShowCheckout(true);
+      return;
+    }
     setEnrollError('');
     setEnrollSuccess('');
     setEnrollingFree(true);
     try {
-      const regResp = await apiFetch('/api/enrollments/register-access', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          courseId: course.id,
-          source: 'free',
-          isFreeCourse: isCourseFree,
-        }),
-      });
-      const regData = await regResp.json();
-      if (!regResp.ok) throw new Error(regData.error || 'Free enrollment failed');
-
       const enrollId = `enr_${user.uid}_${course.id}`;
       const enrollRef = doc(db, 'enrollments', enrollId);
       const existingEnroll = await getDoc(enrollRef).catch(() => null);
@@ -216,7 +185,6 @@ export function CourseDetailView({
         courseId: course.id,
         status: 'active',
         source: 'free',
-        verificationProof: regData.verificationProof,
         createdAt: existingEnroll?.exists()
           ? existingEnroll.data()?.createdAt || serverTimestamp()
           : serverTimestamp(),
@@ -229,7 +197,6 @@ export function CourseDetailView({
         courseId: course.id,
         status: 'active',
         source: 'free',
-        verificationProof: regData.verificationProof,
       };
       onEnrolled?.(createdEnrollment);
       setEnrollSuccess(
@@ -250,18 +217,6 @@ export function CourseDetailView({
     setEnrollSuccess('');
     setEnrollingFree(true);
     try {
-      const regResp = await apiFetch('/api/enrollments/register-access', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: user.uid,
-          courseId: course.id,
-          source: 'admin',
-        }),
-      });
-      const regData = await regResp.json();
-      if (!regResp.ok) throw new Error(regData.error || 'Admin enrollment failed');
-
       const enrollId = `enr_${user.uid}_${course.id}`;
       const enrollRef = doc(db, 'enrollments', enrollId);
       const existingEnroll = await getDoc(enrollRef).catch(() => null);
@@ -275,7 +230,6 @@ export function CourseDetailView({
         courseId: course.id,
         status: 'active',
         source: 'admin',
-        verificationProof: regData.verificationProof,
         expiresAt: expiresIso,
         createdAt: existingEnroll?.exists()
           ? existingEnroll.data()?.createdAt || serverTimestamp()
@@ -289,7 +243,6 @@ export function CourseDetailView({
         courseId: course.id,
         status: 'active',
         source: 'admin',
-        verificationProof: regData.verificationProof,
         expiresAt: expiresIso,
       };
       onEnrolled?.(createdEnrollment);
@@ -335,7 +288,7 @@ export function CourseDetailView({
     }
   };
 
-  const handleOpenMaterial = async (mat: StudyMaterial) => {
+  const handleOpenMaterial = (mat: StudyMaterial) => {
     if (!user) {
       onRequireAuth();
       return;
@@ -344,31 +297,21 @@ export function CourseDetailView({
       setShowCheckout(true);
       return;
     }
-    try {
-      const mediaId = mat.fileUrl.split('/').pop() || '';
-      const resp = await apiFetch('/api/media/access-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mediaId,
-          courseId: course.id,
-          isFreePreview: mat.isFree,
-          courseIsFree: course.isFree,
-          verificationProof: enrollment?.verificationProof || '',
-          paymentId: enrollment?.paymentId || '',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Access denied');
-      const a = document.createElement('a');
-      a.href = data.streamUrl;
-      a.download = mat.fileName;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.click();
-    } catch (err) {
-      setStreamError(err instanceof Error ? err.message : String(err));
+    const directUrl = resolvePlayableMediaUrl(mat.fileUrl);
+    if (!directUrl) {
+      setStreamError(
+        lang === 'bn'
+          ? 'এই স্টাডি ম্যাটেরিয়ালের ডাইরেক্ট ফাইল লিংক পাওয়া যায়নি।'
+          : 'Direct study material URL unavailable.',
+      );
+      return;
     }
+    const a = document.createElement('a');
+    a.href = directUrl;
+    a.download = mat.fileName;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.click();
   };
 
   const completedCount = courseLessons.filter((l) =>

@@ -12,7 +12,7 @@ import {
   Radio,
   Video,
 } from 'lucide-react';
-import { apiFetch, db } from '../firebase/client';
+import { db } from '../firebase/client';
 import { t } from '../i18n/translations';
 import {
   type AppNotification,
@@ -67,6 +67,9 @@ export function StudentDashboard({
   onNavigate,
 }: StudentDashboardProps) {
   const [refundMsg, setRefundMsg] = useState('');
+  const [refundTargetPay, setRefundTargetPay] = useState<PaymentRecord | null>(null);
+  const [refundReasonInput, setRefundReasonInput] = useState('');
+  const [refundSubmitting, setRefundSubmitting] = useState(false);
 
   const activeEnrollments = enrollments.filter(
     (e) => e.userId === user.uid && e.status === 'active',
@@ -106,27 +109,38 @@ export function StudentDashboard({
     };
   };
 
-  const handleRequestRefund = async (pay: PaymentRecord) => {
-    const reason = window.prompt(
-      lang === 'bn' ? 'রিফান্ডের কারণ লিখুন:' : 'Please enter reason for refund request:',
-    );
-    if (!reason || reason.trim().length < 3) return;
+  const handleRequestRefund = (pay: PaymentRecord) => {
+    setRefundMsg('');
+    setRefundTargetPay(pay);
+    setRefundReasonInput('');
+  };
+
+  const handleSubmitRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundTargetPay) return;
+    const trimmed = refundReasonInput.trim();
+    if (trimmed.length < 3) {
+      setRefundMsg(
+        lang === 'bn' ? 'কমপক্ষে ৩ অক্ষরের কারণ লিখুন।' : 'Please enter at least 3 characters.',
+      );
+      return;
+    }
+    setRefundSubmitting(true);
     try {
-      await apiFetch('/api/payments/refund-request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderId: pay.razorpayOrderId }),
-      });
-      await updateDoc(doc(db, 'payments', pay.id), {
+      await updateDoc(doc(db, 'payments', refundTargetPay.id), {
         status: 'refund_requested',
-        refundReason: reason.trim().slice(0, 500),
+        refundReason: trimmed.slice(0, 500),
         updatedAt: serverTimestamp(),
       });
       setRefundMsg(
         lang === 'bn' ? 'রিফান্ড অনুরোধ জমা হয়েছে।' : 'Refund request submitted for review.',
       );
+      setRefundTargetPay(null);
+      setRefundReasonInput('');
     } catch {
       setRefundMsg(lang === 'bn' ? 'রিফান্ড অনুরোধ ব্যর্থ হয়েছে।' : 'Refund request failed.');
+    } finally {
+      setRefundSubmitting(false);
     }
   };
 
@@ -287,6 +301,52 @@ export function StudentDashboard({
                 </tbody>
               </table>
             </div>
+          )}
+          {refundTargetPay && (
+            <form
+              onSubmit={handleSubmitRefund}
+              className="mt-4 p-4 rounded-xl bg-[#F4F6FA] border border-slate-200 space-y-3 text-xs"
+            >
+              <div className="font-bold text-[#0A1633]">
+                {lang === 'bn' ? 'রিফান্ডের কারণ লিখুন' : 'Submit Refund Request'} —{' '}
+                {refundTargetPay.courseTitle || refundTargetPay.courseId}
+              </div>
+              <textarea
+                rows={2}
+                required
+                minLength={3}
+                maxLength={500}
+                value={refundReasonInput}
+                onChange={(e) => setRefundReasonInput(e.target.value)}
+                placeholder={
+                  lang === 'bn' ? 'রিফান্ডের কারণ বিস্তারিত লিখুন...' : 'Describe reason for refund...'
+                }
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={refundSubmitting}
+                  className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-semibold disabled:opacity-60"
+                >
+                  {refundSubmitting
+                    ? t(lang, 'loading')
+                    : lang === 'bn'
+                      ? 'অনুরোধ জমা দিন'
+                      : 'Submit Request'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRefundTargetPay(null);
+                    setRefundReasonInput('');
+                  }}
+                  className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+              </div>
+            </form>
           )}
         </div>
       </div>

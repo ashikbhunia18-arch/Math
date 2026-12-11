@@ -149,6 +149,7 @@ export interface LiveClass {
   egressId?: string;
   recordingStatus: 'idle' | 'recording' | 'processing' | 'completed' | 'failed';
   isScreenSharing?: boolean;
+  hostMutedAll?: boolean;
   startedAt?: string;
   endedAt?: string;
   createdBy: string;

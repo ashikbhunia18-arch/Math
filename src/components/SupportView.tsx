@@ -10,7 +10,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { ImagePlus, LifeBuoy, Send } from 'lucide-react';
-import { apiFetch, db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db, handleFirestoreError, OperationType } from '../firebase/client';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
 import {
@@ -87,13 +87,7 @@ export function SupportView({ user, lang, tickets }: SupportViewProps) {
           false,
           setUploadPct,
         );
-        const tok = await apiFetch('/api/media/access-token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mediaId: up.mediaId, courseId: 'support' }),
-        });
-        const tokData = await tok.json();
-        imageUrl = tokData.streamUrl || '';
+        imageUrl = up.storagePath;
       }
 
       const ticketId = `tkt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;

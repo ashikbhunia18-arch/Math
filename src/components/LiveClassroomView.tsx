@@ -10,7 +10,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { Room, RoomEvent } from 'livekit-client';
+import { uploadMediaWithProgress } from '../utils/mediaUpload';
 import {
   ArrowLeft,
   CircleDot,
@@ -24,7 +24,7 @@ import {
   Video,
   VideoOff,
 } from 'lucide-react';
-import { apiFetch, db, handleFirestoreError, OperationType } from '../firebase/client';
+import { db, handleFirestoreError, OperationType } from '../firebase/client';
 import { t } from '../i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -65,19 +65,18 @@ export function LiveClassroomView({
   const [camOn, setCamOn] = useState(false);
   const [screenOn, setScreenOn] = useState(false);
   const [hostMutedAll, setHostMutedAll] = useState(false);
-  const [connectionMode, setConnectionMode] = useState<string>('connecting');
+  const [connectionMode, setConnectionMode] = useState<string>('in-app-classroom');
   const [errorMsg, setErrorMsg] = useState('');
   const [activeRecordingId, setActiveRecordingId] = useState<string>('');
-  const [activeEgressId, setActiveEgressId] = useState<string>(liveClass.egressId || '');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
-  const roomRef = useRef<Room | null>(null);
   const startTimeRef = useRef<number>(Date.now());
-  const chunkQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingMimeRef = useRef<string>('video/webm');
 
   const canAccess = isAdmin || isEnrolled || Boolean(course?.isFree);
 
@@ -88,19 +87,28 @@ export function LiveClassroomView({
     };
   }, []);
 
-  // Listen to live class doc updates
+  // Listen to live class doc updates (sync status, recordingStatus, and hostMutedAll directly via Firestore)
   useEffect(() => {
     const unsub = onSnapshot(
       doc(db, 'live_classes', liveClass.id),
       (snap) => {
         if (snap.exists()) {
-          setLiveState(snap.data() as LiveClass);
+          const data = snap.data() as LiveClass;
+          setLiveState(data);
+          const muted = Boolean(data.hostMutedAll);
+          setHostMutedAll(muted);
+          if (muted && !isAdmin) {
+            setMicOn(false);
+            mediaStreamRef.current?.getAudioTracks().forEach((tr) => {
+              tr.enabled = false;
+            });
+          }
         }
       },
       (err) => handleFirestoreError(err, OperationType.GET, `live_classes/${liveClass.id}`),
     );
     return unsub;
-  }, [liveClass.id]);
+  }, [liveClass.id, isAdmin]);
 
   // Listen to live chat & questions
   useEffect(() => {
@@ -171,61 +179,14 @@ export function LiveClassroomView({
     };
   }, [liveClass.id, liveClass.courseId, user.uid, user.displayName, user.email, isAdmin, canAccess]);
 
-  // Connect LiveKit token + SSE signaling
+  // Clean up local media tracks on exit
   useEffect(() => {
     if (!canAccess) return;
-    let active = true;
-    const evtSource = new EventSource(`/api/live/events/${encodeURIComponent(liveClass.id)}`);
-    evtSource.addEventListener('mute_all', (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as { muted: boolean };
-        setHostMutedAll(data.muted);
-        if (data.muted && !isAdmin) {
-          setMicOn(false);
-          mediaStreamRef.current?.getAudioTracks().forEach((tr) => {
-            tr.enabled = false;
-          });
-        }
-      } catch {}
-    });
-
-    (async () => {
-      try {
-        const resp = await apiFetch('/api/livekit/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            roomName: liveClass.roomName,
-            courseId: liveClass.courseId,
-            courseIsFree: Boolean(course?.isFree),
-            participantName: user.displayName,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || 'Failed to join live room.');
-        if (!active) return;
-
-        if (data.mode === 'livekit-cloud' && data.livekitUrl && data.token) {
-          const room = new Room();
-          room.on(RoomEvent.Disconnected, () => setConnectionMode('disconnected'));
-          await room.connect(data.livekitUrl, data.token);
-          roomRef.current = room;
-          setConnectionMode('livekit-cloud');
-        } else {
-          setConnectionMode('in-app-webrtc-relay');
-        }
-      } catch (err) {
-        if (active) setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
-    })();
-
+    setConnectionMode('in-app-classroom');
     return () => {
-      active = false;
-      evtSource.close();
-      roomRef.current?.disconnect();
-      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
     };
-  }, [liveClass.id, liveClass.roomName, liveClass.courseId, course?.isFree, user.displayName, isAdmin, canAccess]);
+  }, [canAccess]);
 
   // Recording duration ticker
   useEffect(() => {
@@ -322,23 +283,10 @@ export function LiveClassroomView({
     if (!isAdmin) return;
     setErrorMsg('');
     try {
-      const resp = await apiFetch('/api/livekit/start-live', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          liveClassId: liveClass.id,
-          roomName: liveClass.roomName,
-          courseId: liveClass.courseId,
-          chapterId: liveClass.chapterId,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Failed to start live class.');
-
-      const recId = data.recordingId as string;
-      const egId = data.egressId as string;
+      const recId = `rec_${liveClass.id}_${Date.now()}`;
+      const egId = `eg_${Date.now()}`;
       setActiveRecordingId(recId);
-      setActiveEgressId(egId);
+      recordedChunksRef.current = [];
       startTimeRef.current = Date.now();
 
       // Update live_classes doc + create Firestore recording doc in 'recording' state
@@ -380,7 +328,7 @@ export function LiveClassroomView({
         createdAt: serverTimestamp(),
       });
 
-      // Start automatic client->server MediaRecorder egress stream
+      // Start local MediaRecorder capture (uploaded directly to Firebase Storage when live ends)
       const captureStream =
         mediaStreamRef.current && mediaStreamRef.current.getVideoTracks().length > 0
           ? mediaStreamRef.current
@@ -390,16 +338,11 @@ export function LiveClassroomView({
         const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
           ? 'video/webm;codecs=vp8,opus'
           : 'video/webm';
+        recordingMimeRef.current = mimeType;
         const recorder = new MediaRecorder(captureStream, { mimeType });
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) {
-            chunkQueueRef.current = chunkQueueRef.current.then(async () => {
-              await apiFetch(`/api/livekit/egress-chunk/${recId}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'video/webm' },
-                body: ev.data,
-              });
-            });
+            recordedChunksRef.current.push(ev.data);
           }
         };
         recorder.start(1500);
@@ -413,8 +356,8 @@ export function LiveClassroomView({
   const handleEndLive = async () => {
     if (!isAdmin) return;
     setErrorMsg('');
+    const recId = activeRecordingId || `rec_${liveClass.id}`;
     try {
-      const recId = activeRecordingId || `rec_${liveClass.id}`;
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         await new Promise<void>((resolve) => {
           const rec = recorderRef.current!;
@@ -422,7 +365,6 @@ export function LiveClassroomView({
           rec.stop();
         });
       }
-      await chunkQueueRef.current;
 
       await updateDoc(doc(db, 'live_classes', liveClass.id), {
         status: 'ended',
@@ -439,38 +381,57 @@ export function LiveClassroomView({
       }
 
       const durationSeconds = Math.max(1, Math.floor((Date.now() - startTimeRef.current) / 1000));
-      const resp = await apiFetch('/api/livekit/end-live', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          liveClassId: liveClass.id,
-          recordingId: recId,
-          egressId: activeEgressId,
-          courseId: liveClass.courseId,
-          chapterId: liveClass.chapterId,
-          title: liveClass.title,
-          durationSeconds,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Failed to finalize recording.');
+      const recordingBlob = new Blob(recordedChunksRef.current, { type: recordingMimeRef.current });
+      recordedChunksRef.current = [];
 
-      await updateDoc(doc(db, 'live_classes', liveClass.id), {
-        recordingStatus: data.status,
-        updatedAt: serverTimestamp(),
-      });
+      if (recordingBlob.size > 0 && activeRecordingId) {
+        const up = await uploadMediaWithProgress(
+          recordingBlob,
+          'recording',
+          liveClass.courseId,
+          liveClass.chapterId,
+          false,
+          () => {},
+          `${recId}.webm`,
+        );
 
-      if (activeRecordingId) {
-        await updateDoc(doc(db, 'recordings', recId), {
-          status: data.status,
-          storagePath: data.storagePath || '',
-          fileSizeBytes: data.fileSizeBytes || 0,
-          durationSeconds: data.durationSeconds || durationSeconds,
+        await updateDoc(doc(db, 'live_classes', liveClass.id), {
+          recordingStatus: 'completed',
           updatedAt: serverTimestamp(),
         });
+
+        await updateDoc(doc(db, 'recordings', recId), {
+          status: 'completed',
+          storagePath: up.storagePath,
+          fileSizeBytes: recordingBlob.size,
+          durationSeconds,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(doc(db, 'live_classes', liveClass.id), {
+          recordingStatus: 'failed',
+          updatedAt: serverTimestamp(),
+        });
+        if (activeRecordingId) {
+          await updateDoc(doc(db, 'recordings', recId), {
+            status: 'failed',
+            durationSeconds,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      await updateDoc(doc(db, 'live_classes', liveClass.id), {
+        recordingStatus: 'failed',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      if (activeRecordingId) {
+        await updateDoc(doc(db, 'recordings', recId), {
+          status: 'failed',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
     }
   };
 
@@ -478,10 +439,9 @@ export function LiveClassroomView({
     if (!isAdmin) return;
     const nextMuted = !hostMutedAll;
     setHostMutedAll(nextMuted);
-    await apiFetch(`/api/live/signal/${liveClass.id}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event: 'mute_all', payload: { muted: nextMuted } }),
+    await updateDoc(doc(db, 'live_classes', liveClass.id), {
+      hostMutedAll: nextMuted,
+      updatedAt: serverTimestamp(),
     });
   };
 
