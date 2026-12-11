@@ -171,7 +171,7 @@ service cloud.firestore {
 
     function isValidLiveClass(data) {
       return data.keys().hasAll(['id', 'courseId', 'chapterId', 'title', 'scheduledAt', 'status', 'roomName', 'recordingStatus', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'courseId', 'chapterId', 'title', 'titleBn', 'teacherName', 'scheduledAt', 'status', 'roomName', 'egressId', 'recordingStatus', 'isScreenSharing', 'hostMutedAll', 'startedAt', 'endedAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'courseId', 'chapterId', 'title', 'titleBn', 'teacherName', 'scheduledAt', 'status', 'roomName', 'sessionId', 'egressId', 'recordingStatus', 'isScreenSharing', 'hostMutedAll', 'startedAt', 'endedAt', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.courseId)
         && isValidId(data.chapterId)
@@ -181,6 +181,7 @@ service cloud.firestore {
         && data.scheduledAt is string && data.scheduledAt.size() >= 4 && data.scheduledAt.size() <= 64
         && data.status in ['scheduled', 'live', 'ended']
         && data.roomName is string && data.roomName.size() >= 2 && data.roomName.size() <= 128
+        && isOptString(data, 'sessionId', 128)
         && isOptString(data, 'egressId', 128)
         && data.recordingStatus in ['idle', 'recording', 'processing', 'completed', 'failed']
         && isOptBool(data, 'isScreenSharing')
@@ -557,8 +558,8 @@ service cloud.firestore {
 
     // 7. live_classes
     match /live_classes/{liveClassId} {
-      allow get: if isValidId(liveClassId) && (isAdmin() || existing().status in ['scheduled', 'live'] || isVerifiedUser());
-      allow list: if isAdmin() || isVerifiedUser() || resource.data.status in ['scheduled', 'live'];
+      allow get: if isValidId(liveClassId) && (isAdmin() || isSignedIn() || existing().status in ['scheduled', 'live']);
+      allow list: if isAdmin() || isSignedIn() || resource.data.status in ['scheduled', 'live'];
       allow create: if isValidId(liveClassId)
         && isAdmin()
         && isValidLiveClass(incoming())
@@ -575,12 +576,81 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(liveClassId) && isAdmin();
+
+      // WebRTC signaling subcollections for native in-app Live Classroom (Admin -> Students)
+      match /peers/{peerId} {
+        allow get: if isValidId(peerId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+        allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+        allow create: if isValidId(peerId)
+          && isSignedIn()
+          && incoming().keys().hasAll(['id', 'userId', 'sessionId', 'state', 'createdAt'])
+          && incoming().keys().hasOnly(['id', 'userId', 'userName', 'sessionId', 'state', 'offer', 'answer', 'createdAt', 'updatedAt'])
+          && incoming().id == peerId
+          && incoming().userId == request.auth.uid
+          && isOptString(incoming(), 'userName', 120)
+          && incoming().sessionId is string && incoming().sessionId.size() >= 2 && incoming().sessionId.size() <= 128
+          && incoming().state == 'waiting'
+          && (!('offer' in incoming()) || incoming().offer == null)
+          && (!('answer' in incoming()) || incoming().answer == null)
+          && incoming().createdAt == request.time
+          && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+        allow update: if isValidId(peerId)
+          && isSignedIn()
+          && incoming().keys().hasAll(['id', 'userId', 'sessionId', 'state', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'userId', 'userName', 'sessionId', 'state', 'offer', 'answer', 'createdAt', 'updatedAt'])
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().sessionId == existing().sessionId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().state in ['waiting', 'offered', 'connected', 'closed']
+          && (!('offer' in incoming()) || incoming().offer == null || incoming().offer is map)
+          && (!('answer' in incoming()) || incoming().answer == null || incoming().answer is map)
+          && (
+            isAdmin() ||
+            (
+              existing().userId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'answer', 'updatedAt'])
+              && incoming().state in ['waiting', 'connected']
+            )
+          );
+        allow delete: if isValidId(peerId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+
+        match /adminCandidates/{candId} {
+          allow get, list: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow create: if isValidId(candId)
+            && isAdmin()
+            && incoming().keys().hasAll(['candidate', 'createdAt'])
+            && incoming().keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+            && incoming().candidate is string && incoming().candidate.size() <= 4000
+            && (!('sdpMid' in incoming()) || incoming().sdpMid == null || (incoming().sdpMid is string && incoming().sdpMid.size() <= 64))
+            && (!('sdpMLineIndex' in incoming()) || incoming().sdpMLineIndex == null || (incoming().sdpMLineIndex is number && incoming().sdpMLineIndex >= 0))
+            && incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+        }
+
+        match /studentCandidates/{candId} {
+          allow get, list: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+          allow create: if isValidId(candId)
+            && isSignedIn()
+            && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid
+            && incoming().keys().hasAll(['candidate', 'createdAt'])
+            && incoming().keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+            && incoming().candidate is string && incoming().candidate.size() <= 4000
+            && (!('sdpMid' in incoming()) || incoming().sdpMid == null || (incoming().sdpMid is string && incoming().sdpMid.size() <= 64))
+            && (!('sdpMLineIndex' in incoming()) || incoming().sdpMLineIndex == null || (incoming().sdpMLineIndex is number && incoming().sdpMLineIndex >= 0))
+            && incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isValidId(candId) && (isAdmin() || (isSignedIn() && get(/databases/$(database)/documents/live_classes/$(liveClassId)/peers/$(peerId)).data.userId == request.auth.uid));
+        }
+      }
     }
 
     // 8. recordings
     match /recordings/{recordingId} {
-      allow get: if isValidId(recordingId) && (isAdmin() || (isVerifiedUser() && existing().isPublished == true));
-      allow list: if isAdmin() || (isVerifiedUser() && resource.data.isPublished == true);
+      allow get: if isValidId(recordingId) && (isAdmin() || (isSignedIn() && existing().isPublished == true));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.isPublished == true);
       allow create: if isValidId(recordingId)
         && isAdmin()
         && isValidRecording(incoming())
@@ -605,7 +675,7 @@ service cloud.firestore {
       allow get: if isValidId(doubtId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isValidId(doubtId)
-        && isVerifiedUser()
+        && isSignedIn()
         && isValidDoubt(incoming())
         && incoming().id == doubtId
         && incoming().userId == request.auth.uid
@@ -623,7 +693,7 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            isVerifiedUser()
+            isSignedIn()
             && existing().userId == request.auth.uid
             && existing().status != 'resolved'
             && incoming().diff(existing()).affectedKeys().hasOnly(['questionText', 'imageUrl', 'updatedAt'])
@@ -637,7 +707,7 @@ service cloud.firestore {
       allow get: if isValidId(replyId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.ownerId == request.auth.uid);
       allow create: if isValidId(replyId)
-        && isVerifiedUser()
+        && isSignedIn()
         && isValidDoubtReply(incoming())
         && incoming().id == replyId
         && incoming().userId == request.auth.uid
@@ -800,7 +870,7 @@ service cloud.firestore {
       allow get: if isValidId(attendanceId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isValidId(attendanceId)
-        && isVerifiedUser()
+        && isSignedIn()
         && isValidAttendance(incoming())
         && incoming().id == attendanceId
         && incoming().userId == request.auth.uid
@@ -808,23 +878,23 @@ service cloud.firestore {
         && incoming().joinedAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(attendanceId)
-        && isVerifiedUser()
+        && isSignedIn()
         && isValidAttendance(incoming())
         && incoming().id == existing().id
         && incoming().userId == existing().userId
         && incoming().liveClassId == existing().liveClassId
-        && incoming().joinedAt == existing().joinedAt
+        && incoming().courseId == existing().courseId
         && incoming().updatedAt == request.time
-        && (isAdmin() || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
+        && (isAdmin() || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'userName', 'userEmail', 'joinedAt', 'updatedAt'])));
       allow delete: if isValidId(attendanceId) && isAdmin();
     }
 
     // 18. live_chat
     match /live_chat/{messageId} {
-      allow get: if isValidId(messageId) && (isAdmin() || isVerifiedUser());
-      allow list: if isAdmin() || (isVerifiedUser() && resource.data.liveClassId is string);
+      allow get: if isValidId(messageId) && (isAdmin() || isSignedIn());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.liveClassId is string);
       allow create: if isValidId(messageId)
-        && isVerifiedUser()
+        && isSignedIn()
         && isValidLiveChat(incoming())
         && incoming().id == messageId
         && incoming().userId == request.auth.uid

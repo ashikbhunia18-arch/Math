@@ -146,6 +146,7 @@ export interface LiveClass {
   scheduledAt: string;
   status: 'scheduled' | 'live' | 'ended';
   roomName: string;
+  sessionId?: string;
   egressId?: string;
   recordingStatus: 'idle' | 'recording' | 'processing' | 'completed' | 'failed';
   isScreenSharing?: boolean;

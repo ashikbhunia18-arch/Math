@@ -100,10 +100,6 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
 
   const handleSubmitDoubt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user.emailVerified) {
-      setErrorMsg(t(lang, 'verifyEmailDesc'));
-      return;
-    }
     if (!courseId) {
       setErrorMsg(
         lang === 'bn'
@@ -113,6 +109,8 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
       return;
     }
     const effectiveChapterId = chapterId || courseChapters[0]?.id || 'general';
+    const safeUserName =
+      (user.displayName || user.email?.split('@')[0] || 'Student').trim().slice(0, 120) || 'Student';
     setSubmitting(true);
     setUploadPct(0);
     setErrorMsg('');
@@ -125,7 +123,7 @@ export function DoubtsView({ user, lang, courses, chapters, doubts }: DoubtsView
       await setDoc(doc(db, 'doubts', doubtId), {
         id: doubtId,
         userId: user.uid,
-        userName: user.displayName,
+        userName: safeUserName,
         courseId,
         chapterId: effectiveChapterId,
         title: title.trim().slice(0, 180),

@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   collection,
+  deleteDoc,
   doc,
   limit,
   onSnapshot,
@@ -12,18 +13,30 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Camera,
   CheckCircle2,
+  ExternalLink,
   Hand,
   HelpCircle,
   Lock,
+  Maximize2,
   MessageSquare,
   Mic,
+  MicOff,
+  Minimize2,
+  MonitorUp,
   Radio,
+  RefreshCw,
   Send,
   ShieldCheck,
+  SwitchCamera,
   Upload,
   Users,
   Video,
+  VideoOff,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase/client';
 import { t } from '../i18n/translations';
@@ -49,6 +62,24 @@ interface LiveClassroomViewProps {
   onExit: () => void;
 }
 
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+interface AdminPeerEntry {
+  pc: RTCPeerConnection;
+  videoSender?: RTCRtpSender;
+  audioSender?: RTCRtpSender;
+  unsubDoc: () => void;
+  unsubCand: () => void;
+  pendingCandidates: RTCIceCandidateInit[];
+  remoteSet: boolean;
+  addedCandIds: Set<string>;
+}
+
 export function LiveClassroomView({
   liveClass,
   course,
@@ -59,11 +90,23 @@ export function LiveClassroomView({
 }: LiveClassroomViewProps) {
   const isAdmin =
     user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
+  const safeUserName =
+    (user.displayName || user.email?.split('@')[0] || 'Student').trim().slice(0, 120) ||
+    'Student';
+  const safeChapterId =
+    (liveClass.chapterId || 'ch_general').replace(/[^a-zA-Z0-9_-]/g, '_') || 'ch_general';
+
   const [liveState, setLiveState] = useState<LiveClass>(liveClass);
   const [messages, setMessages] = useState<LiveChatMessage[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [courseDoubts, setCourseDoubts] = useState<Doubt[]>([]);
   const [sideTab, setSideTab] = useState<'chat' | 'doubt'>('chat');
+
+  // Fullscreen & Landscape mode state
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [showFsChatDrawer, setShowFsChatDrawer] = useState(true);
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const usingNativeFullscreenRef = useRef(false);
 
   // Chat inputs
   const [chatText, setChatText] = useState('');
@@ -76,11 +119,47 @@ export function LiveClassroomView({
   const [doubtSending, setDoubtSending] = useState(false);
   const [doubtNotice, setDoubtNotice] = useState('');
 
-  // Admin room name override before starting live
-  const [customRoomInput, setCustomRoomInput] = useState(liveClass.roomName || '');
-  const [errorMsg, setErrorMsg] = useState('');
+  // Admin Camera, Mic, Screen Share & Broadcaster WebRTC state
+  const adminVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const adminPeersRef = useRef<Map<string, AdminPeerEntry>>(new Map());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micMeterRafRef = useRef<number | null>(null);
 
+  const [mediaReady, setMediaReady] = useState(false);
+  const [mediaBusy, setMediaBusy] = useState(false);
+  const [micEnabled, setMicEnabled] = useState(true);
+  const [camEnabled, setCamEnabled] = useState(true);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const isScreenSharingRef = useRef(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [connectedStudentsCount, setConnectedStudentsCount] = useState(0);
+  const [mediaError, setMediaError] = useState('');
+  const [isInsideIframe, setIsInsideIframe] = useState(false);
+
+  // Student Receiver WebRTC state (strictly watch & listen only — zero camera/mic)
+  const studentVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [studentConnState, setStudentConnState] = useState<
+    'idle' | 'connecting' | 'connected' | 'reconnecting'
+  >('idle');
+  const [studentHasStream, setStudentHasStream] = useState(false);
+  const [studentHasVideoTrack, setStudentHasVideoTrack] = useState(true);
+  const [studentMuted, setStudentMuted] = useState(false);
+  const [needsAudioTap, setNeedsAudioTap] = useState(false);
+  const [reconnectTick, setReconnectTick] = useState(0);
+
+  const [errorMsg, setErrorMsg] = useState('');
   const canAccess = isAdmin || isEnrolled || Boolean(course?.isFree);
+
+  useEffect(() => {
+    try {
+      setIsInsideIframe(window.self !== window.top);
+    } catch {
+      setIsInsideIframe(true);
+    }
+  }, []);
 
   useEffect(() => {
     enableProtectedScreen();
@@ -89,14 +168,83 @@ export function LiveClassroomView({
     };
   }, []);
 
-  // Real-time Firestore listener for live class status & room name
+  // Sync browser native fullscreen exits + unlock orientation
+  useEffect(() => {
+    const handleFsChange = () => {
+      const fsEl = document.fullscreenElement;
+      if (!fsEl && usingNativeFullscreenRef.current) {
+        usingNativeFullscreenRef.current = false;
+        setIsFullScreen(false);
+        try {
+          (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+        } catch {
+          // Ignore unsupported orientation unlock
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      try {
+        (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
+
+  const enterFullScreen = async () => {
+    setIsFullScreen(true);
+    const el = stageContainerRef.current;
+    if (el?.requestFullscreen) {
+      try {
+        await el.requestFullscreen();
+        usingNativeFullscreenRef.current = true;
+      } catch {
+        usingNativeFullscreenRef.current = false;
+      }
+    }
+    try {
+      const orientation = screen.orientation as { lock?: (mode: string) => Promise<void> } | undefined;
+      if (orientation?.lock) {
+        await orientation.lock('landscape');
+      }
+    } catch {
+      // Gracefully ignore on desktop browsers
+    }
+  };
+
+  const exitFullScreen = async () => {
+    setIsFullScreen(false);
+    usingNativeFullscreenRef.current = false;
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
+    try {
+      (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const toggleFullScreen = () => {
+    if (isFullScreen) {
+      void exitFullScreen();
+    } else {
+      void enterFullScreen();
+    }
+  };
+
+  // Real-time Firestore listener for live class status & WebRTC sessionId
   useEffect(() => {
     const unsub = onSnapshot(
       doc(db, 'live_classes', liveClass.id),
       (snap) => {
         if (snap.exists()) {
-          const data = snap.data() as LiveClass;
-          setLiveState(data);
+          setLiveState(snap.data() as LiveClass);
         }
       },
       (err) => handleFirestoreError(err, OperationType.GET, `live_classes/${liveClass.id}`),
@@ -137,18 +285,22 @@ export function LiveClassroomView({
     return unsub;
   }, [liveClass.id, canAccess]);
 
-  // Real-time doubt box listener (Admin sees all course doubts; student sees own doubts for this course)
+  // Real-time doubt box listener
   useEffect(() => {
     if (!canAccess) return;
     const q = isAdmin
       ? query(collection(db, 'doubts'), where('courseId', '==', liveClass.courseId), limit(50))
       : query(collection(db, 'doubts'), where('userId', '==', user.uid), limit(50));
-    const unsub = onSnapshot(q, (snap) => {
-      const items = snap.docs
-        .map((d) => d.data() as Doubt)
-        .filter((d) => d.courseId === liveClass.courseId);
-      setCourseDoubts(items);
-    });
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs
+          .map((d) => d.data() as Doubt)
+          .filter((d) => d.courseId === liveClass.courseId);
+        setCourseDoubts(items);
+      },
+      (err) => setErrorMsg(err.message),
+    );
     return unsub;
   }, [canAccess, isAdmin, liveClass.courseId, user.uid]);
 
@@ -163,8 +315,8 @@ export function LiveClassroomView({
         liveClassId: liveClass.id,
         courseId: liveClass.courseId,
         userId: user.uid,
-        userName: user.displayName,
-        userEmail: user.email,
+        userName: safeUserName,
+        userEmail: user.email || '',
         status: 'present',
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -191,77 +343,719 @@ export function LiveClassroomView({
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     };
-  }, [liveClass.id, liveClass.courseId, user.uid, user.displayName, user.email, isAdmin, canAccess]);
+  }, [liveClass.id, liveClass.courseId, user.uid, safeUserName, user.email, isAdmin, canAccess]);
 
-  const sanitizedRoomName = useMemo(() => {
-    const raw = (liveState.roomName || liveClass.roomName || `NextStep_${liveClass.id}`)
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '');
-    return raw || `NextStep_${liveClass.id}`;
-  }, [liveState.roomName, liveClass.roomName, liveClass.id]);
+  // Live microphone audio meter for Admin
+  const startMicMeter = useCallback((stream: MediaStream) => {
+    if (micMeterRafRef.current) cancelAnimationFrame(micMeterRafRef.current);
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) return;
 
-  // Build strict role-based Jitsi Meet embed URL
-  // Admin: Mic + Camera + Screen Share enabled
-  // Student: Watch & Listen ONLY — Mic, Camera, and Screen Share completely disabled
-  const jitsiEmbedUrl = useMemo(() => {
-    const displayLabel = isAdmin ? `${user.displayName} (Teacher)` : user.displayName;
-    const adminToolbar = [
-      'microphone',
-      'camera',
-      'desktop',
-      'fullscreen',
-      'fodeviceselection',
-      'settings',
-      'tileview',
-    ];
-    const studentToolbar = ['fullscreen', 'tileview'];
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
 
-    const params: string[] = [
-      `userInfo.displayName=${encodeURIComponent(JSON.stringify(displayLabel))}`,
-      'config.prejoinPageEnabled=false',
-      'config.disableDeepLinking=true',
-      'config.disableInviteFunctions=true',
-      'config.disableThirdPartyRequests=true',
-      'config.startSilent=false',
-      'interfaceConfig.SHOW_JITSI_WATERMARK=false',
-      'interfaceConfig.SHOW_WATERMARK_FOR_GUESTS=false',
-      'interfaceConfig.SHOW_BRAND_WATERMARK=false',
-      'interfaceConfig.SHOW_POWERED_BY=false',
-      'interfaceConfig.MOBILE_APP_PROMO=false',
-    ];
+      const tick = () => {
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i];
+        const avg = sum / data.length;
+        setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        micMeterRafRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch {
+      // Ignore if AudioContext is unavailable
+    }
+  }, []);
 
-    if (isAdmin) {
-      params.push(
-        'config.startWithAudioMuted=false',
-        'config.startWithVideoMuted=false',
-        'config.disableInitialGUM=false',
-        `config.toolbarButtons=${encodeURIComponent(JSON.stringify(adminToolbar))}`,
-        `interfaceConfig.TOOLBAR_BUTTONS=${encodeURIComponent(JSON.stringify(adminToolbar))}`,
+  const stopAllAdminMedia = useCallback(() => {
+    if (micMeterRafRef.current) {
+      cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      screenStreamRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      localStreamRef.current = null;
+    }
+    if (adminVideoRef.current) {
+      adminVideoRef.current.srcObject = null;
+    }
+    isScreenSharingRef.current = false;
+    setIsScreenSharing(false);
+    setMediaReady(false);
+    setMicLevel(0);
+  }, []);
+
+  const closeAllAdminPeers = useCallback(() => {
+    adminPeersRef.current.forEach((entry) => {
+      entry.unsubDoc();
+      entry.unsubCand();
+      entry.pc.close();
+    });
+    adminPeersRef.current.clear();
+    setConnectedStudentsCount(0);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      closeAllAdminPeers();
+      stopAllAdminMedia();
+    };
+  }, [closeAllAdminPeers, stopAllAdminMedia]);
+
+  // Attach localStream to admin <video> element whenever view/fullscreen switches
+  useEffect(() => {
+    if (isAdmin && mediaReady && adminVideoRef.current) {
+      const displayStream =
+        isScreenSharing && screenStreamRef.current
+          ? screenStreamRef.current
+          : localStreamRef.current;
+      if (displayStream && adminVideoRef.current.srcObject !== displayStream) {
+        adminVideoRef.current.srcObject = displayStream;
+        adminVideoRef.current.play().catch(() => {});
+      }
+    }
+  }, [isAdmin, mediaReady, isFullScreen, isScreenSharing]);
+
+  const explainMediaError = (err: unknown): string => {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : String(err);
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      if (isInsideIframe) {
+        return lang === 'bn'
+          ? 'প্রিভিউ ফ্রেম বা ব্রাউজার থেকে ক্যামেরা ও মাইকের অনুমতি ব্লক করা আছে। অনুগ্রহ করে নিচের "নতুন ট্যাবে খুলুন" বাটনে ক্লিক করে সরাসরি ব্রাউজারে ওপেন করুন অথবা ব্রাউজার পারমিশনে Camera ও Microphone Allow করুন।'
+          : 'Camera/Microphone access was blocked by the browser or embedded preview frame. Click "Open in New Tab" below or allow Camera & Microphone in your browser site permissions.';
+      }
+      return lang === 'bn'
+        ? 'ব্রাউজারে ক্যামেরা ও মাইক্রোফোনের অনুমতি (Allow) দিন। তারপর আবার চেষ্টা করুন।'
+        : 'Camera & Microphone permission denied. Please allow Camera & Mic in browser site settings and try again.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return lang === 'bn'
+        ? 'এই ডিভাইসে কোনো ক্যামেরা বা মাইক্রোফোন পাওয়া যায়নি।'
+        : 'No camera or microphone hardware was detected on this device.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return lang === 'bn'
+        ? 'ক্যামেরা বা মাইক অন্য কোনো অ্যাপ ব্যবহার করছে। সেই অ্যাপ বন্ধ করে আবার চেষ্টা করুন।'
+        : 'Camera or microphone is currently in use by another app. Close it and retry.';
+    }
+    return msg;
+  };
+
+  // Start Admin Camera & Mic directly on our origin (no Jitsi/external iframe!)
+  const startAdminMedia = async (audioOnly = false): Promise<MediaStream | null> => {
+    if (!isAdmin) return null;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setMediaError(
+        lang === 'bn'
+          ? 'এই ব্রাউজারে সরাসরি ক্যামেরা/মাইক সাপোর্ট করছে না। অনুগ্রহ করে Chrome বা Safari দিয়ে HTTPS লিংক খুলুন।'
+          : 'Camera/Mic API is unavailable in this browser context. Please open the HTTPS app directly in Chrome or Safari.',
       );
-    } else {
-      params.push(
-        'config.startWithAudioMuted=true',
-        'config.startWithVideoMuted=true',
-        'config.disableInitialGUM=true',
-        'config.disableShortcuts=true',
-        `config.toolbarButtons=${encodeURIComponent(JSON.stringify(studentToolbar))}`,
-        `interfaceConfig.TOOLBAR_BUTTONS=${encodeURIComponent(JSON.stringify(studentToolbar))}`,
-      );
+      return null;
     }
 
-    return `https://meet.jit.si/${encodeURIComponent(sanitizedRoomName)}#${params.join('&')}`;
-  }, [sanitizedRoomName, isAdmin, user.displayName]);
+    setMediaBusy(true);
+    setMediaError('');
+    try {
+      let stream: MediaStream | null = null;
+      if (!audioOnly) {
+        const attempts: MediaStreamConstraints[] = [
+          {
+            video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          },
+          { video: { facingMode }, audio: true },
+          { video: true, audio: true },
+        ];
+        let lastErr: unknown = null;
+        for (const constraints of attempts) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia(constraints);
+            break;
+          } catch (e) {
+            lastErr = e;
+            if (e instanceof Error && e.name === 'NotAllowedError') break;
+          }
+        }
+        // Fallback: if camera fails/not available, try audio-only mic automatically
+        if (!stream) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            setMediaError(
+              lang === 'bn'
+                ? 'ক্যামেরা পাওয়া যায়নি বা ব্যস্ত আছে, তাই শুধুমাত্র মাইক্রোফোন (অডিও লাইভ) চালু করা হয়েছে।'
+                : 'Camera unavailable, started with Microphone (Audio Live) mode.',
+            );
+          } catch {
+            throw lastErr;
+          }
+        }
+      } else {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false,
+        });
+      }
+
+      if (!stream) return null;
+
+      stopAllAdminMedia();
+      localStreamRef.current = stream;
+
+      const hasVideo = stream.getVideoTracks().length > 0;
+      const hasAudio = stream.getAudioTracks().length > 0;
+      setCamEnabled(hasVideo && stream.getVideoTracks()[0].enabled);
+      setMicEnabled(hasAudio && stream.getAudioTracks()[0].enabled);
+      setMediaReady(true);
+
+      if (adminVideoRef.current) {
+        adminVideoRef.current.srcObject = stream;
+        adminVideoRef.current.play().catch(() => {});
+      }
+      startMicMeter(stream);
+
+      // Update any existing connected peer senders if camera/mic was re-acquired
+      const vTrack = stream.getVideoTracks()[0] || null;
+      const aTrack = stream.getAudioTracks()[0] || null;
+      adminPeersRef.current.forEach((entry) => {
+        if (vTrack && entry.videoSender) {
+          entry.videoSender.replaceTrack(vTrack).catch(() => {});
+        }
+        if (aTrack && entry.audioSender) {
+          entry.audioSender.replaceTrack(aTrack).catch(() => {});
+        }
+      });
+
+      return stream;
+    } catch (err) {
+      setMediaError(explainMediaError(err));
+      return null;
+    } finally {
+      setMediaBusy(false);
+    }
+  };
+
+  const toggleAdminMic = async () => {
+    if (!localStreamRef.current) {
+      await startAdminMedia();
+      return;
+    }
+    const audioTracks = localStreamRef.current.getAudioTracks();
+    if (audioTracks.length === 0) {
+      setMediaError(
+        lang === 'bn' ? 'কোনো মাইক্রোফোন ট্র্যাক পাওয়া যায়নি।' : 'No microphone track available.',
+      );
+      return;
+    }
+    const next = !micEnabled;
+    audioTracks.forEach((tr) => {
+      tr.enabled = next;
+    });
+    setMicEnabled(next);
+  };
+
+  const toggleAdminCamera = async () => {
+    if (!localStreamRef.current) {
+      await startAdminMedia();
+      return;
+    }
+    const videoTracks = localStreamRef.current.getVideoTracks();
+    if (videoTracks.length === 0) {
+      // Try upgrading from audio-only to camera+audio
+      const newStream = await startAdminMedia(false);
+      if (newStream && liveState.status === 'live') {
+        const nextSessionId = `sess_${Date.now().toString(36)}`;
+        await updateDoc(doc(db, 'live_classes', liveClass.id), {
+          sessionId: nextSessionId,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      return;
+    }
+    const next = !camEnabled;
+    videoTracks.forEach((tr) => {
+      tr.enabled = next;
+    });
+    setCamEnabled(next);
+  };
+
+  const handleFlipCamera = async () => {
+    if (!isAdmin || mediaBusy) return;
+    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(nextFacing);
+    if (!localStreamRef.current) return;
+
+    setMediaBusy(true);
+    setMediaError('');
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing },
+        audio: false,
+      });
+      const newVideoTrack = camStream.getVideoTracks()[0];
+      if (!newVideoTrack) return;
+
+      const oldVideoTracks = localStreamRef.current.getVideoTracks();
+      oldVideoTracks.forEach((oldTrack) => {
+        localStreamRef.current?.removeTrack(oldTrack);
+        oldTrack.stop();
+      });
+      localStreamRef.current.addTrack(newVideoTrack);
+      newVideoTrack.enabled = camEnabled;
+
+      if (!isScreenSharing && adminVideoRef.current) {
+        adminVideoRef.current.srcObject = localStreamRef.current;
+        adminVideoRef.current.play().catch(() => {});
+      }
+
+      if (!isScreenSharing) {
+        adminPeersRef.current.forEach((entry) => {
+          entry.videoSender?.replaceTrack(newVideoTrack).catch(() => {});
+        });
+      }
+    } catch (err) {
+      setMediaError(explainMediaError(err));
+    } finally {
+      setMediaBusy(false);
+    }
+  };
+
+  const stopScreenShare = useCallback(() => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      screenStreamRef.current = null;
+    }
+    isScreenSharingRef.current = false;
+    setIsScreenSharing(false);
+    const camTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+    adminPeersRef.current.forEach((entry) => {
+      if (entry.videoSender && camTrack) {
+        entry.videoSender.replaceTrack(camTrack).catch(() => {});
+      }
+    });
+    if (adminVideoRef.current && localStreamRef.current) {
+      adminVideoRef.current.srcObject = localStreamRef.current;
+      adminVideoRef.current.play().catch(() => {});
+    }
+  }, []);
+
+  const handleToggleScreenShare = async () => {
+    if (!isAdmin) return;
+    if (isScreenSharing) {
+      stopScreenShare();
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setMediaError(
+        lang === 'bn'
+          ? 'এই মোবাইল বা ব্রাউজারে স্ক্রিন শেয়ার সাপোর্ট করে না।'
+          : 'Screen sharing is not supported in this browser.',
+      );
+      return;
+    }
+    try {
+      const scrStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const scrTrack = scrStream.getVideoTracks()[0];
+      if (!scrTrack) return;
+      screenStreamRef.current = scrStream;
+      isScreenSharingRef.current = true;
+      setIsScreenSharing(true);
+
+      scrTrack.onended = () => {
+        stopScreenShare();
+      };
+
+      adminPeersRef.current.forEach((entry) => {
+        entry.videoSender?.replaceTrack(scrTrack).catch(() => {});
+      });
+      if (adminVideoRef.current) {
+        adminVideoRef.current.srcObject = scrStream;
+        adminVideoRef.current.play().catch(() => {});
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name !== 'AbortError') {
+        setMediaError(explainMediaError(err));
+      }
+    }
+  };
+
+  // Admin WebRTC Broadcaster signaling loop
+  useEffect(() => {
+    if (!isAdmin || liveState.status !== 'live' || !liveState.sessionId || !mediaReady) {
+      return;
+    }
+    const activeSessionId = liveState.sessionId;
+    const peersQuery = query(
+      collection(db, 'live_classes', liveClass.id, 'peers'),
+      where('sessionId', '==', activeSessionId),
+      limit(60),
+    );
+
+    const updatePeerCount = () => {
+      let count = 0;
+      adminPeersRef.current.forEach((p) => {
+        if (
+          p.pc.connectionState === 'connected' ||
+          p.pc.iceConnectionState === 'connected' ||
+          p.pc.iceConnectionState === 'completed'
+        ) {
+          count++;
+        }
+      });
+      setConnectedStudentsCount(count);
+    };
+
+    const unsubPeers = onSnapshot(peersQuery, (snap) => {
+      const stream = localStreamRef.current;
+      if (!stream) return;
+
+      snap.docs.forEach(async (peerDoc) => {
+        const peerData = peerDoc.data() as {
+          id: string;
+          state: string;
+          answer?: RTCSessionDescriptionInit;
+        };
+        const peerId = peerData.id;
+
+        if (peerData.state !== 'waiting' || adminPeersRef.current.has(peerId)) {
+          return;
+        }
+
+        const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+        let videoSender: RTCRtpSender | undefined;
+        let audioSender: RTCRtpSender | undefined;
+
+        const audioTrack = stream.getAudioTracks()[0];
+        if (audioTrack) {
+          audioSender = pc.addTrack(audioTrack, stream);
+        }
+        const activeVideoTrack =
+          isScreenSharingRef.current && screenStreamRef.current
+            ? screenStreamRef.current.getVideoTracks()[0]
+            : stream.getVideoTracks()[0];
+        if (activeVideoTrack) {
+          videoSender = pc.addTrack(activeVideoTrack, stream);
+        }
+
+        const entry: AdminPeerEntry = {
+          pc,
+          videoSender,
+          audioSender,
+          unsubDoc: () => {},
+          unsubCand: () => {},
+          pendingCandidates: [],
+          remoteSet: false,
+          addedCandIds: new Set(),
+        };
+        adminPeersRef.current.set(peerId, entry);
+
+        pc.onconnectionstatechange = () => {
+          updatePeerCount();
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            entry.unsubDoc();
+            entry.unsubCand();
+            pc.close();
+            adminPeersRef.current.delete(peerId);
+            updatePeerCount();
+          }
+        };
+        pc.oniceconnectionstatechange = updatePeerCount;
+
+        pc.onicecandidate = (ev) => {
+          if (!ev.candidate) return;
+          const candId = `ac_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          setDoc(
+            doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates', candId),
+            {
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid ?? null,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
+              createdAt: serverTimestamp(),
+            },
+          ).catch(() => {});
+        };
+
+        entry.unsubDoc = onSnapshot(
+          doc(db, 'live_classes', liveClass.id, 'peers', peerId),
+          async (dSnap) => {
+            if (!dSnap.exists()) return;
+            const d = dSnap.data() as { answer?: RTCSessionDescriptionInit };
+            if (d.answer && !entry.remoteSet) {
+              entry.remoteSet = true;
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
+                for (const c of entry.pendingCandidates) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+                entry.pendingCandidates = [];
+              } catch {
+                // Ignore race
+              }
+            }
+          },
+        );
+
+        entry.unsubCand = onSnapshot(
+          collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates'),
+          (cSnap) => {
+            cSnap.docs.forEach((cd) => {
+              if (entry.addedCandIds.has(cd.id)) return;
+              entry.addedCandIds.add(cd.id);
+              const cData = cd.data() as RTCIceCandidateInit;
+              if (entry.remoteSet) {
+                pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
+              } else {
+                entry.pendingCandidates.push(cData);
+              }
+            });
+          },
+        );
+
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await updateDoc(doc(db, 'live_classes', liveClass.id, 'peers', peerId), {
+            state: 'offered',
+            offer: { type: offer.type, sdp: offer.sdp },
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setMediaError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    });
+
+    return () => {
+      unsubPeers();
+      closeAllAdminPeers();
+    };
+  }, [
+    isAdmin,
+    liveClass.id,
+    liveState.status,
+    liveState.sessionId,
+    mediaReady,
+    closeAllAdminPeers,
+  ]);
+
+  // Student WebRTC Receiver signaling loop (Watch & Listen ONLY — Zero Mic/Camera)
+  useEffect(() => {
+    if (isAdmin || !canAccess || liveState.status !== 'live' || !liveState.sessionId) {
+      setStudentConnState('idle');
+      setStudentHasStream(false);
+      return;
+    }
+
+    let disposed = false;
+    const sessionId = liveState.sessionId;
+    const peerId = `p_${user.uid.slice(0, 20)}_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 5)}`;
+    const peerRef = doc(db, 'live_classes', liveClass.id, 'peers', peerId);
+
+    setStudentConnState('connecting');
+    setStudentHasStream(false);
+    setNeedsAudioTap(false);
+
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const remoteStream = new MediaStream();
+    let remoteOfferSet = false;
+    const pendingAdminCands: RTCIceCandidateInit[] = [];
+    const addedAdminCandIds = new Set<string>();
+    let answerSent = false;
+
+    pc.ontrack = (event) => {
+      if (disposed) return;
+      const incomingStream =
+        event.streams && event.streams[0] ? event.streams[0] : remoteStream;
+      if (!event.streams || !event.streams[0]) {
+        remoteStream.addTrack(event.track);
+      }
+
+      const vTracks = incomingStream.getVideoTracks();
+      setStudentHasVideoTrack(vTracks.length > 0);
+      setStudentHasStream(true);
+      setStudentConnState('connected');
+
+      const videoEl = studentVideoRef.current;
+      if (videoEl) {
+        if (videoEl.srcObject !== incomingStream) {
+          videoEl.srcObject = incomingStream;
+        }
+        videoEl.muted = studentMuted;
+        videoEl.play().catch(() => {
+          // Browser autoplay policy blocked unmuted playback — fall back to muted + show tap to unmute
+          videoEl.muted = true;
+          setStudentMuted(true);
+          setNeedsAudioTap(true);
+          videoEl.play().catch(() => {});
+        });
+      }
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || disposed) return;
+      const candId = `sc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setDoc(
+        doc(db, 'live_classes', liveClass.id, 'peers', peerId, 'studentCandidates', candId),
+        {
+          candidate: ev.candidate.candidate,
+          sdpMid: ev.candidate.sdpMid ?? null,
+          sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
+          createdAt: serverTimestamp(),
+        },
+      ).catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (disposed) return;
+      if (pc.connectionState === 'connected') {
+        setStudentConnState('connected');
+      } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+        setStudentConnState('reconnecting');
+      }
+    };
+
+    // Announce student viewer peer doc to Admin
+    setDoc(peerRef, {
+      id: peerId,
+      userId: user.uid,
+      userName: safeUserName,
+      sessionId,
+      state: 'waiting',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }).catch((err) => {
+      if (!disposed) setErrorMsg(err instanceof Error ? err.message : String(err));
+    });
+
+    const unsubPeerDoc = onSnapshot(peerRef, async (snap) => {
+      if (disposed || !snap.exists()) return;
+      const data = snap.data() as { offer?: RTCSessionDescriptionInit };
+      if (data.offer && !remoteOfferSet && !answerSent) {
+        remoteOfferSet = true;
+        answerSent = true;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+          for (const c of pendingAdminCands) {
+            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+          pendingAdminCands.length = 0;
+
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await updateDoc(peerRef, {
+            state: 'connected',
+            answer: { type: answer.type, sdp: answer.sdp },
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          if (!disposed) setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      }
+    });
+
+    const unsubAdminCands = onSnapshot(
+      collection(db, 'live_classes', liveClass.id, 'peers', peerId, 'adminCandidates'),
+      (cSnap) => {
+        if (disposed) return;
+        cSnap.docs.forEach((cd) => {
+          if (addedAdminCandIds.has(cd.id)) return;
+          addedAdminCandIds.add(cd.id);
+          const cData = cd.data() as RTCIceCandidateInit;
+          if (remoteOfferSet) {
+            pc.addIceCandidate(new RTCIceCandidate(cData)).catch(() => {});
+          } else {
+            pendingAdminCands.push(cData);
+          }
+        });
+      },
+    );
+
+    return () => {
+      disposed = true;
+      unsubPeerDoc();
+      unsubAdminCands();
+      pc.close();
+      if (studentVideoRef.current) {
+        studentVideoRef.current.srcObject = null;
+      }
+      deleteDoc(peerRef).catch(() => {});
+    };
+  }, [
+    isAdmin,
+    canAccess,
+    liveClass.id,
+    liveState.status,
+    liveState.sessionId,
+    user.uid,
+    safeUserName,
+    reconnectTick,
+  ]);
+
+  const handleTapUnmuteStudent = () => {
+    setStudentMuted(false);
+    setNeedsAudioTap(false);
+    if (studentVideoRef.current) {
+      studentVideoRef.current.muted = false;
+      studentVideoRef.current.play().catch(() => {});
+    }
+  };
+
+  const toggleStudentMute = () => {
+    const next = !studentMuted;
+    setStudentMuted(next);
+    setNeedsAudioTap(false);
+    if (studentVideoRef.current) {
+      studentVideoRef.current.muted = next;
+      if (!next) studentVideoRef.current.play().catch(() => {});
+    }
+  };
 
   const handleStartLive = async () => {
     if (!isAdmin) return;
     setErrorMsg('');
+    setMediaError('');
+
+    let activeStream = localStreamRef.current;
+    if (!activeStream) {
+      activeStream = await startAdminMedia(false);
+      if (!activeStream) return;
+    }
+
     try {
-      const cleanedRoom =
-        customRoomInput.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120) || sanitizedRoomName;
+      const nextSessionId = `sess_${Date.now().toString(36)}`;
+      closeAllAdminPeers();
 
       await updateDoc(doc(db, 'live_classes', liveClass.id), {
         status: 'live',
-        roomName: cleanedRoom,
+        sessionId: nextSessionId,
         startedAt: new Date().toISOString(),
         updatedAt: serverTimestamp(),
       });
@@ -293,6 +1087,8 @@ export function LiveClassroomView({
         endedAt: new Date().toISOString(),
         updatedAt: serverTimestamp(),
       });
+      closeAllAdminPeers();
+      stopAllAdminMedia();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -301,13 +1097,14 @@ export function LiveClassroomView({
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!chatText.trim()) return;
+    setErrorMsg('');
     const msgId = `lcmsg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     try {
       await setDoc(doc(db, 'live_chat', msgId), {
         id: msgId,
         liveClassId: liveClass.id,
         userId: user.uid,
-        userName: user.displayName,
+        userName: safeUserName,
         senderRole: isAdmin ? 'admin' : 'student',
         isQuestion,
         message: chatText.trim().slice(0, 1000),
@@ -316,6 +1113,7 @@ export function LiveClassroomView({
       setChatText('');
       setIsQuestion(false);
     } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
       handleFirestoreError(err, OperationType.CREATE, `live_chat/${msgId}`);
     }
   };
@@ -325,6 +1123,7 @@ export function LiveClassroomView({
     if (!doubtTitle.trim() || !doubtText.trim()) return;
     setDoubtSending(true);
     setDoubtNotice('');
+    setErrorMsg('');
     try {
       let imageUrl = '';
       if (doubtFile) {
@@ -332,7 +1131,7 @@ export function LiveClassroomView({
           doubtFile,
           'image',
           liveClass.courseId,
-          liveClass.chapterId,
+          safeChapterId,
           false,
           () => {},
         );
@@ -343,9 +1142,9 @@ export function LiveClassroomView({
       await setDoc(doc(db, 'doubts', id), {
         id,
         userId: user.uid,
-        userName: user.displayName,
+        userName: safeUserName,
         courseId: liveClass.courseId,
-        chapterId: liveClass.chapterId,
+        chapterId: safeChapterId,
         title: doubtTitle.trim().slice(0, 180),
         questionText: doubtText.trim().slice(0, 3000),
         ...(imageUrl ? { imageUrl } : {}),
@@ -391,67 +1190,293 @@ export function LiveClassroomView({
     );
   }
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-3.5">
-        <div className="flex items-center gap-3">
+  const chatAndDoubtPanel = (
+    <div
+      className={
+        isFullScreen
+          ? 'bg-white flex flex-col w-full h-[46dvh] md:h-full md:w-80 lg:w-96 shrink-0 border-t md:border-t-0 md:border-l border-slate-200'
+          : 'lg:col-span-4 bg-white border border-slate-200 rounded-2xl flex flex-col h-[540px]'
+      }
+    >
+      <div className="flex items-center border-b border-slate-200">
+        <div className="flex-1 grid grid-cols-2">
           <button
-            onClick={onExit}
-            className="p-2 rounded-lg hover:bg-slate-100 text-slate-700"
-            aria-label="Leave classroom"
+            type="button"
+            onClick={() => setSideTab('chat')}
+            className={`py-3 text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              sideTab === 'chat'
+                ? 'border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/40'
+                : 'border-transparent text-slate-600 hover:text-[#0A1633]'
+            }`}
           >
-            <ArrowLeft className="w-4 h-4" />
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>{lang === 'bn' ? 'লাইভ চ্যাট' : 'Live Chat'}</span>
+            <span className="text-[11px] font-mono-num text-slate-400">({messages.length})</span>
           </button>
-          <div>
-            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
-              <span>{course?.title || 'NEXT STEP'}</span>
-              <span>·</span>
-              <span className="font-mono-num">Room: {sanitizedRoomName}</span>
-            </div>
-            <h1 className="text-base font-bold text-[#0A1633]">{liveState.title}</h1>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          {liveState.status === 'live' && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-50 text-red-600 font-bold">
-              <Radio className="w-3.5 h-3.5" />
-              LIVE
+          <button
+            type="button"
+            onClick={() => setSideTab('doubt')}
+            className={`py-3 text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              sideTab === 'doubt'
+                ? 'border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/40'
+                : 'border-transparent text-slate-600 hover:text-[#0A1633]'
+            }`}
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>{lang === 'bn' ? 'ডাউট বক্স' : 'Doubt Box'}</span>
+            <span className="text-[11px] font-mono-num text-slate-400">
+              ({courseDoubts.length})
             </span>
-          )}
+          </button>
+        </div>
+        {isFullScreen && (
+          <button
+            type="button"
+            onClick={() => setShowFsChatDrawer(false)}
+            className="p-2.5 text-slate-500 hover:text-[#0A1633]"
+            aria-label="Hide chat panel"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
 
-          <span className="inline-flex items-center gap-1.5 text-slate-600 font-mono-num">
-            <Users className="w-4 h-4" />
-            {attendance.filter((a) => a.status === 'present').length}
-          </span>
+      {sideTab === 'chat' ? (
+        <>
+          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            {messages.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center mt-8">
+                {lang === 'bn'
+                  ? 'ক্লাস চ্যাটে প্রশ্ন বা বার্তা লিখুন।'
+                  : 'Ask a question or post in live chat.'}
+              </p>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`p-3 rounded-xl text-xs ${
+                    m.isQuestion
+                      ? 'bg-amber-50 border border-amber-200'
+                      : m.senderRole === 'admin'
+                        ? 'bg-blue-50 border border-blue-200'
+                        : 'bg-[#F4F6FA]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-bold text-[#0A1633]">
+                      {m.userName} {m.senderRole === 'admin' ? '(Teacher)' : ''}
+                    </span>
+                    {m.isQuestion && (
+                      <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
+                        <Hand className="w-3 h-3" /> Q
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-700">{m.message}</p>
+                </div>
+              ))
+            )}
+          </div>
 
-          {isAdmin && liveState.status !== 'live' && (
-            <div className="flex flex-wrap items-center gap-2">
+          <form onSubmit={handleSendChat} className="p-3 border-t border-slate-200 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isQuestion}
+                  onChange={(e) => setIsQuestion(e.target.checked)}
+                />
+                {lang === 'bn' ? 'প্রশ্ন হিসেবে চিহ্নিত করুন' : 'Mark as Student Question'}
+              </label>
+            </div>
+            <div className="flex gap-2">
               <input
                 type="text"
-                value={customRoomInput}
-                onChange={(e) => setCustomRoomInput(e.target.value)}
-                placeholder="Room Name"
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-mono-num w-44"
+                maxLength={1000}
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+                placeholder={lang === 'bn' ? 'লাইভ চ্যাটে লিখুন...' : 'Type message...'}
+                className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
               />
               <button
-                onClick={handleStartLive}
-                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold"
+                type="submit"
+                className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] text-white hover:bg-[#1E40AF]"
+                aria-label="Send message"
               >
-                {t(lang, 'startLive')}
+                <Send className="w-4 h-4" />
               </button>
             </div>
-          )}
-          {isAdmin && liveState.status === 'live' && (
-            <button
-              onClick={handleEndLive}
-              className="px-4 py-2 rounded-lg bg-[#0A1633] hover:bg-slate-800 text-white font-semibold"
-            >
-              {t(lang, 'endLive')}
-            </button>
-          )}
+          </form>
+        </>
+      ) : (
+        <div className="flex-1 flex flex-col overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+            {doubtNotice && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{doubtNotice}</span>
+              </div>
+            )}
+            {courseDoubts.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center mt-6">
+                {lang === 'bn'
+                  ? 'এই কোর্সের কোনো ডাউট এখনো জমা হয়নি।'
+                  : 'No doubts submitted for this course yet.'}
+              </p>
+            ) : (
+              courseDoubts.map((d) => (
+                <div
+                  key={d.id}
+                  className="p-3 rounded-xl bg-[#F4F6FA] border border-slate-200 text-xs"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 mb-0.5">
+                    <span className="font-semibold text-[#0A1633]">{d.userName}</span>
+                    <span className="uppercase font-mono-num">{d.status}</span>
+                  </div>
+                  <div className="font-bold text-[#0A1633]">{d.title}</div>
+                  <p className="text-slate-600 mt-1">{d.questionText}</p>
+                </div>
+              ))
+            )}
+          </div>
+
+          <form
+            onSubmit={handleSubmitClassroomDoubt}
+            className="p-3 border-t border-slate-200 space-y-2 text-xs"
+          >
+            <input
+              type="text"
+              required
+              value={doubtTitle}
+              onChange={(e) => setDoubtTitle(e.target.value)}
+              placeholder={lang === 'bn' ? 'প্রশ্নের শিরোনাম...' : 'Doubt title...'}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300"
+            />
+            <textarea
+              rows={2}
+              required
+              value={doubtText}
+              onChange={(e) => setDoubtText(e.target.value)}
+              placeholder={
+                lang === 'bn'
+                  ? 'আপনার ডাউট বা সমস্যা বিস্তারিত লিখুন...'
+                  : 'Describe your doubt in detail...'
+              }
+              className="w-full px-3 py-2 rounded-lg border border-slate-300"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="cursor-pointer inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1D4ED8] truncate">
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {doubtFile ? doubtFile.name : lang === 'bn' ? 'ছবি যোগ করুন' : 'Attach Image'}
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => setDoubtFile(e.target.files?.[0] || null)}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={doubtSending}
+                className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-semibold shrink-0 disabled:opacity-60"
+              >
+                {doubtSending
+                  ? t(lang, 'loading')
+                  : lang === 'bn'
+                    ? 'ডাউট পাঠান'
+                    : 'Submit Doubt'}
+              </button>
+            </div>
+          </form>
         </div>
-      </div>
+      )}
+    </div>
+  );
+
+  const presentCount = attendance.filter((a) => a.status === 'present').length;
+
+  return (
+    <div className="space-y-4">
+      {/* Top Bar (shown in normal mode) */}
+      {!isFullScreen && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-3.5">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={onExit}
+              className="p-2 rounded-lg hover:bg-slate-100 text-slate-700"
+              aria-label="Leave classroom"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <div>
+              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                <span>{course?.title || 'NEXT STEP'}</span>
+                {isAdmin && (
+                  <>
+                    <span>·</span>
+                    <span className="font-mono-num text-[#1D4ED8]">
+                      {lang === 'bn' ? `সংযুক্ত: ${connectedStudentsCount}` : `Watching: ${connectedStudentsCount}`}
+                    </span>
+                  </>
+                )}
+              </div>
+              <h1 className="text-base font-bold text-[#0A1633]">{liveState.title}</h1>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            {liveState.status === 'live' && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-red-50 text-red-600 font-bold">
+                <Radio className="w-3.5 h-3.5" />
+                LIVE
+              </span>
+            )}
+
+            <span className="inline-flex items-center gap-1.5 text-slate-600 font-mono-num">
+              <Users className="w-4 h-4" />
+              {presentCount}
+            </span>
+
+            <button
+              type="button"
+              onClick={toggleFullScreen}
+              className="px-3.5 py-2 rounded-lg bg-[#0A1633] hover:bg-[#1D4ED8] text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'ফুল স্ক্রিন' : 'Full Screen'}</span>
+            </button>
+
+            {isAdmin && liveState.status !== 'live' && (
+              <button
+                type="button"
+                disabled={mediaBusy}
+                onClick={handleStartLive}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>
+                  {mediaBusy
+                    ? t(lang, 'loading')
+                    : lang === 'bn'
+                      ? 'ক্যামেরা ও লাইভ শুরু করুন'
+                      : 'Go Live Now'}
+                </span>
+              </button>
+            )}
+            {isAdmin && liveState.status === 'live' && (
+              <button
+                type="button"
+                onClick={handleEndLive}
+                className="px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white font-semibold"
+              >
+                {t(lang, 'endLive')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
@@ -459,249 +1484,460 @@ export function LiveClassroomView({
         </div>
       )}
 
-      <div className="grid lg:grid-cols-12 gap-4">
-        {/* Inbuilt Jitsi Meet Video Stage */}
-        <div className="lg:col-span-8 bg-[#0A1633] rounded-2xl overflow-hidden border border-slate-800 flex flex-col">
-          <div className="relative aspect-video bg-black flex items-center justify-center">
-            {!isAdmin && liveState.status !== 'live' ? (
-              <div className="p-8 text-center text-white space-y-3 max-w-md">
-                <Radio className="w-10 h-10 text-blue-400 mx-auto" />
-                <h2 className="text-lg font-bold">
-                  {liveState.status === 'ended'
-                    ? lang === 'bn'
-                      ? 'লাইভ ক্লাসটি শেষ হয়েছে'
-                      : 'Live Class Has Ended'
-                    : lang === 'bn'
-                      ? 'শিক্ষক লাইভ ক্লাস শুরু করার জন্য অপেক্ষা করা হচ্ছে...'
-                      : 'Waiting for Teacher to Start Live Class...'}
-                </h2>
-                <p className="text-xs text-slate-300">
-                  {lang === 'bn'
-                    ? 'ক্লাস শুরু হলে স্বয়ংক্রিয়ভাবে এখানে ভিডিও ও অডিও চালু হয়ে যাবে।'
-                    : 'The live classroom video and audio will appear automatically here as soon as the teacher starts.'}
-                </p>
-              </div>
-            ) : (
-              <>
-                <iframe
-                  key={`${sanitizedRoomName}_${isAdmin ? 'admin' : 'student'}`}
-                  title={`NEXT STEP Live Classroom - ${liveState.title}`}
-                  src={jitsiEmbedUrl}
-                  allow={
-                    isAdmin
-                      ? 'camera; microphone; display-capture; autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture'
-                      : 'autoplay; encrypted-media; fullscreen; picture-in-picture'
-                  }
-                  allowFullScreen
-                  className="w-full h-full border-0"
-                />
-                <div className="pointer-events-none absolute top-3 right-4 px-2.5 py-1 rounded bg-[#0A1633]/65 text-[11px] font-bold font-mono-num text-white/75 select-none">
-                  NEXT STEP LIVE
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="px-5 py-3 bg-[#122452] flex flex-wrap items-center justify-between gap-3 text-xs text-white">
-            {isAdmin ? (
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1.5 text-emerald-300 font-semibold">
-                  <Mic className="w-3.5 h-3.5" />
-                  <Video className="w-3.5 h-3.5" />
-                  {lang === 'bn'
-                    ? 'অ্যাডমিন কন্ট্রোল: মাইক, ক্যামেরা ও স্ক্রিন শেয়ার সক্রিয়'
-                    : 'Admin Controls: Mic, Camera & Screen Share enabled inside room'}
-                </span>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2 text-blue-100">
-                <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                <span>
-                  {lang === 'bn'
-                    ? 'শুধুমাত্র দেখা ও শোনার মোড · শিক্ষার্থীদের জন্য মাইক ও ক্যামেরা বন্ধ। প্রশ্ন করতে পাশের লাইভ চ্যাট বা ডাউট বক্স ব্যবহার করুন।'
-                    : 'Watch & Listen Mode · Mic and Camera are disabled for students. Use Live Chat or Doubt Box to ask questions.'}
-                </span>
-              </div>
+      {mediaError && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <span>{mediaError}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => startAdminMedia(true)}
+              className="px-3 py-1.5 rounded-lg bg-amber-700 text-white font-semibold"
+            >
+              {lang === 'bn' ? 'শুধু মাইক চালু করুন' : 'Use Mic Only'}
+            </button>
+            {isInsideIframe && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-lg bg-[#0A1633] text-white font-semibold inline-flex items-center gap-1"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'নতুন ট্যাবে খুলুন' : 'Open in New Tab'}</span>
+              </a>
             )}
           </div>
         </div>
+      )}
 
-        {/* Live Chat & Doubt Box Panel */}
-        <div className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl flex flex-col h-[540px]">
-          <div className="grid grid-cols-2 border-b border-slate-200">
-            <button
-              type="button"
-              onClick={() => setSideTab('chat')}
-              className={`py-3 text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
-                sideTab === 'chat'
-                  ? 'border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/40'
-                  : 'border-transparent text-slate-600 hover:text-[#0A1633]'
-              }`}
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              <span>{lang === 'bn' ? 'লাইভ চ্যাট' : 'Live Chat'}</span>
-              <span className="text-[11px] font-mono-num text-slate-400">({messages.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSideTab('doubt')}
-              className={`py-3 text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
-                sideTab === 'doubt'
-                  ? 'border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/40'
-                  : 'border-transparent text-slate-600 hover:text-[#0A1633]'
-              }`}
-            >
-              <HelpCircle className="w-3.5 h-3.5" />
-              <span>{lang === 'bn' ? 'ডাউট বক্স' : 'Doubt Box'}</span>
-              <span className="text-[11px] font-mono-num text-slate-400">({courseDoubts.length})</span>
-            </button>
+      {/* Stage + Chat Container (PW-style Fullscreen + Landscape + Side Chat Drawer) */}
+      <div
+        ref={stageContainerRef}
+        className={
+          isFullScreen
+            ? 'fixed inset-0 z-50 bg-[#070F24] flex flex-col w-screen h-[100dvh] overflow-hidden'
+            : 'grid lg:grid-cols-12 gap-4'
+        }
+      >
+        {/* Fullscreen Overlay Header Bar */}
+        {isFullScreen && (
+          <div className="px-4 py-2.5 bg-[#0A1633] border-b border-white/10 flex items-center justify-between gap-3 text-white shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {liveState.status === 'live' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-[11px] font-bold shrink-0">
+                  <Radio className="w-3 h-3" />
+                  LIVE
+                </span>
+              )}
+              <span className="text-xs sm:text-sm font-bold truncate">{liveState.title}</span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 text-xs">
+              {isAdmin && mediaReady && (
+                <>
+                  <button
+                    type="button"
+                    onClick={toggleAdminMic}
+                    className={`p-1.5 rounded-lg ${micEnabled ? 'bg-emerald-600' : 'bg-red-600'}`}
+                    aria-label="Toggle microphone"
+                  >
+                    {micEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleAdminCamera}
+                    className={`p-1.5 rounded-lg ${camEnabled ? 'bg-emerald-600' : 'bg-red-600'}`}
+                    aria-label="Toggle camera"
+                  >
+                    {camEnabled ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowFsChatDrawer((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                  showFsChatDrawer
+                    ? 'bg-[#1D4ED8] text-white'
+                    : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>
+                  {showFsChatDrawer
+                    ? lang === 'bn'
+                      ? 'চ্যাট লুকান'
+                      : 'Hide Chat'
+                    : lang === 'bn'
+                      ? `চ্যাট (${messages.length})`
+                      : `Live Chat (${messages.length})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleFullScreen}
+                className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'ছোট করুন' : 'Exit Full Screen'}</span>
+              </button>
+            </div>
           </div>
+        )}
 
-          {sideTab === 'chat' ? (
-            <>
-              <div className="flex-1 overflow-y-auto p-4 space-y-3">
-                {messages.length === 0 ? (
-                  <p className="text-xs text-slate-400 text-center mt-8">
-                    {lang === 'bn'
-                      ? 'ক্লাস চ্যাটে প্রশ্ন বা বার্তা লিখুন।'
-                      : 'Ask a question or post in live chat.'}
-                  </p>
-                ) : (
-                  messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`p-3 rounded-xl text-xs ${
-                        m.isQuestion
-                          ? 'bg-amber-50 border border-amber-200'
-                          : m.senderRole === 'admin'
-                            ? 'bg-blue-50 border border-blue-200'
-                            : 'bg-[#F4F6FA]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="font-bold text-[#0A1633]">
-                          {m.userName} {m.senderRole === 'admin' ? '(Teacher)' : ''}
-                        </span>
-                        {m.isQuestion && (
-                          <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
-                            <Hand className="w-3 h-3" /> Q
+        {/* Inner wrapper: flex-col on portrait, flex-row on landscape/desktop */}
+        <div
+          className={
+            isFullScreen
+              ? 'flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden'
+              : 'contents'
+          }
+        >
+          {/* Native In-App Video Stage */}
+          <div
+            className={
+              isFullScreen
+                ? 'flex-1 min-w-0 min-h-0 bg-black relative flex flex-col'
+                : 'lg:col-span-8 bg-[#0A1633] rounded-2xl overflow-hidden border border-slate-800 flex flex-col'
+            }
+          >
+            <div
+              className={
+                isFullScreen
+                  ? 'relative flex-1 min-h-0 bg-black flex items-center justify-center'
+                  : 'relative aspect-video bg-black flex items-center justify-center'
+              }
+            >
+              {isAdmin ? (
+                <>
+                  <video
+                    ref={adminVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className={`w-full h-full object-contain ${
+                      !mediaReady || (!camEnabled && !isScreenSharing) ? 'hidden' : ''
+                    }`}
+                  />
+
+                  {!mediaReady && (
+                    <div className="p-6 text-center text-white space-y-4 max-w-md">
+                      <Camera className="w-11 h-11 text-blue-400 mx-auto" />
+                      <h2 className="text-lg font-bold">
+                        {lang === 'bn'
+                          ? 'অ্যাডমিন ক্যামেরা ও মাইক স্টুডিও'
+                          : 'Teacher Camera & Mic Studio'}
+                      </h2>
+                      <p className="text-xs text-slate-300">
+                        {lang === 'bn'
+                          ? 'কোনো এক্সটার্নাল অ্যাপ বা লগইন ছাড়াই সরাসরি অ্যাপের ভেতর থেকে ক্যামেরা ও মাইক্রোফোন চালু করে লাইভ ক্লাস নিন।'
+                          : 'Open your Camera & Microphone directly inside NEXT STEP to teach live without any external login.'}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2.5">
+                        <button
+                          type="button"
+                          disabled={mediaBusy}
+                          onClick={() => startAdminMedia(false)}
+                          className="px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                        >
+                          <Camera className="w-4 h-4" />
+                          <span>
+                            {mediaBusy
+                              ? t(lang, 'loading')
+                              : lang === 'bn'
+                                ? 'ক্যামেরা ও মাইক চালু করুন'
+                                : 'Open Camera & Mic'}
                           </span>
+                        </button>
+                        {liveState.status !== 'live' && (
+                          <button
+                            type="button"
+                            disabled={mediaBusy}
+                            onClick={handleStartLive}
+                            className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                          >
+                            <Radio className="w-4 h-4" />
+                            <span>
+                              {lang === 'bn' ? 'সরাসরি লাইভ শুরু করুন' : 'Start Live Now'}
+                            </span>
+                          </button>
                         )}
                       </div>
-                      <p className="text-slate-700">{m.message}</p>
                     </div>
-                  ))
-                )}
-              </div>
+                  )}
 
-              <form onSubmit={handleSendChat} className="p-3 border-t border-slate-200 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={isQuestion}
-                      onChange={(e) => setIsQuestion(e.target.checked)}
-                    />
-                    {lang === 'bn' ? 'প্রশ্ন হিসেবে চিহ্নিত করুন' : 'Mark as Student Question'}
-                  </label>
+                  {mediaReady && !camEnabled && !isScreenSharing && (
+                    <div className="p-6 text-center text-white space-y-2">
+                      <VideoOff className="w-10 h-10 text-slate-400 mx-auto" />
+                      <div className="text-sm font-bold">
+                        {lang === 'bn'
+                          ? 'ক্যামেরা বন্ধ আছে · মাইক্রোফোন চালু'
+                          : 'Camera Off · Microphone Active'}
+                      </div>
+                    </div>
+                  )}
+
+                  {mediaReady && (
+                    <div className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded bg-black/60 text-[11px] text-white flex items-center gap-2">
+                      <Mic className={`w-3.5 h-3.5 ${micEnabled ? 'text-emerald-400' : 'text-red-400'}`} />
+                      <div className="w-14 h-1.5 rounded-full bg-white/20 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-400 transition-all duration-75"
+                          style={{ width: `${micEnabled ? Math.max(8, micLevel) : 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : liveState.status !== 'live' ? (
+                <div className="p-8 text-center text-white space-y-3 max-w-md">
+                  <Radio className="w-10 h-10 text-blue-400 mx-auto" />
+                  <h2 className="text-lg font-bold">
+                    {liveState.status === 'ended'
+                      ? lang === 'bn'
+                        ? 'লাইভ ক্লাসটি শেষ হয়েছে'
+                        : 'Live Class Has Ended'
+                      : lang === 'bn'
+                        ? 'শিক্ষক লাইভ ক্লাস শুরু করার জন্য অপেক্ষা করা হচ্ছে...'
+                        : 'Waiting for Teacher to Start Live Class...'}
+                  </h2>
+                  <p className="text-xs text-slate-300">
+                    {lang === 'bn'
+                      ? 'শিক্ষক ক্যামেরা ও মাইক চালু করলেই স্বয়ংক্রিয়ভাবে এখানে ক্লাস দেখা ও শোনা যাবে।'
+                      : 'The live video and teacher voice will start automatically here as soon as the teacher goes live.'}
+                  </p>
                 </div>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    maxLength={1000}
-                    value={chatText}
-                    onChange={(e) => setChatText(e.target.value)}
-                    placeholder={lang === 'bn' ? 'লাইভ চ্যাটে লিখুন...' : 'Type message...'}
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
+              ) : (
+                <>
+                  <video
+                    ref={studentVideoRef}
+                    autoPlay
+                    playsInline
+                    muted={studentMuted}
+                    className={`w-full h-full object-contain ${!studentHasStream ? 'hidden' : ''}`}
                   />
-                  <button
-                    type="submit"
-                    className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] text-white hover:bg-[#1E40AF]"
-                    aria-label="Send message"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </div>
-              </form>
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col overflow-hidden">
-              <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-                {doubtNotice && (
-                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>{doubtNotice}</span>
+
+                  {!studentHasStream && (
+                    <div className="p-8 text-center text-white space-y-3 max-w-md">
+                      <RefreshCw className="w-9 h-9 text-blue-400 mx-auto animate-spin" />
+                      <h2 className="text-base font-bold">
+                        {lang === 'bn'
+                          ? 'লাইভ ক্লাসে সংযোগ করা হচ্ছে...'
+                          : 'Connecting to Teacher Live Stream...'}
+                      </h2>
+                      <p className="text-xs text-slate-300">
+                        {lang === 'bn'
+                          ? 'কয়েক সেকেন্ড অপেক্ষা করুন। ভিডিও না এলে নিচের রিফ্রেশ বাটনে ক্লিক করুন।'
+                          : 'Please wait a moment while we connect your live stream.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setReconnectTick((k) => k + 1)}
+                        className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'পুনরায় সংযোগ করুন' : 'Reconnect'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {studentHasStream && !studentHasVideoTrack && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-white gap-2 bg-[#0A1633]/80">
+                      <Volume2 className="w-10 h-10 text-blue-400" />
+                      <span className="text-sm font-bold">
+                        {lang === 'bn'
+                          ? 'শিক্ষকের অডিও লাইভ ক্লাস চলছে'
+                          : 'Teacher Audio Live Class Active'}
+                      </span>
+                    </div>
+                  )}
+
+                  {studentHasStream && needsAudioTap && (
+                    <button
+                      type="button"
+                      onClick={handleTapUnmuteStudent}
+                      className="absolute bottom-4 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 z-10"
+                    >
+                      <Volume2 className="w-4 h-4" />
+                      <span>
+                        {lang === 'bn'
+                          ? 'শিক্ষকের কথা শুনতে ট্যাপ করুন'
+                          : 'Tap to Hear Teacher Audio'}
+                      </span>
+                    </button>
+                  )}
+                </>
+              )}
+
+              <div className="pointer-events-none absolute top-3 right-4 px-2.5 py-1 rounded bg-[#0A1633]/65 text-[11px] font-bold font-mono-num text-white/75 select-none">
+                NEXT STEP LIVE
+              </div>
+            </div>
+
+            {!isFullScreen && (
+              <div className="px-4 py-3 bg-[#122452] flex flex-wrap items-center justify-between gap-2.5 text-xs text-white">
+                {isAdmin ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={toggleAdminMic}
+                      className={`px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                        mediaReady && micEnabled
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-red-600 hover:bg-red-700 text-white'
+                      }`}
+                    >
+                      {mediaReady && micEnabled ? (
+                        <Mic className="w-3.5 h-3.5" />
+                      ) : (
+                        <MicOff className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {!mediaReady
+                          ? lang === 'bn'
+                            ? 'মাইক চালু'
+                            : 'Start Mic'
+                          : micEnabled
+                            ? lang === 'bn'
+                              ? 'মাইক অন'
+                              : 'Mic On'
+                            : lang === 'bn'
+                              ? 'মাইক মিউট'
+                              : 'Muted'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleAdminCamera}
+                      className={`px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                        mediaReady && camEnabled
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-slate-700 hover:bg-slate-600 text-white'
+                      }`}
+                    >
+                      {mediaReady && camEnabled ? (
+                        <Video className="w-3.5 h-3.5" />
+                      ) : (
+                        <VideoOff className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {!mediaReady
+                          ? lang === 'bn'
+                            ? 'ক্যামেরা চালু'
+                            : 'Start Camera'
+                          : camEnabled
+                            ? lang === 'bn'
+                              ? 'ক্যামেরা অন'
+                              : 'Cam On'
+                            : lang === 'bn'
+                              ? 'ক্যামেরা অফ'
+                              : 'Cam Off'}
+                      </span>
+                    </button>
+
+                    {mediaReady && (
+                      <button
+                        type="button"
+                        disabled={mediaBusy}
+                        onClick={handleFlipCamera}
+                        className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <SwitchCamera className="w-3.5 h-3.5" />
+                        <span>{lang === 'bn' ? 'ক্যামেরা ঘোরান' : 'Flip Cam'}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleToggleScreenShare}
+                      className={`px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 ${
+                        isScreenSharing
+                          ? 'bg-amber-500 text-white'
+                          : 'bg-white/15 hover:bg-white/25 text-white'
+                      }`}
+                    >
+                      <MonitorUp className="w-3.5 h-3.5" />
+                      <span>
+                        {isScreenSharing
+                          ? lang === 'bn'
+                            ? 'শেয়ার বন্ধ'
+                            : 'Stop Share'
+                          : lang === 'bn'
+                            ? 'স্ক্রিন শেয়ার'
+                            : 'Share Screen'}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2.5 text-blue-100">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      <span>
+                        {lang === 'bn'
+                          ? 'শুধুমাত্র দেখা ও শোনার মোড · মাইক ও ক্যামেরা বন্ধ'
+                          : 'Watch & Listen Mode · Mic & Camera Disabled'}
+                      </span>
+                    </span>
+                    {liveState.status === 'live' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={toggleStudentMute}
+                          className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          {studentMuted ? (
+                            <VolumeX className="w-3.5 h-3.5 text-red-300" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                          )}
+                          <span>
+                            {studentMuted
+                              ? lang === 'bn'
+                                ? 'সাউন্ড চালু'
+                                : 'Unmute'
+                              : lang === 'bn'
+                                ? 'সাউন্ড বন্ধ'
+                                : 'Mute'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReconnectTick((k) => k + 1)}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>
+                            {studentConnState === 'connected'
+                              ? lang === 'bn'
+                                ? 'সংযুক্ত'
+                                : 'Connected'
+                              : lang === 'bn'
+                                ? 'রিফ্রেশ'
+                                : 'Reconnect'}
+                          </span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
-                {courseDoubts.length === 0 ? (
-                  <p className="text-xs text-slate-400 text-center mt-6">
-                    {lang === 'bn'
-                      ? 'এই কোর্সের কোনো ডাউট এখনো জমা হয়নি।'
-                      : 'No doubts submitted for this course yet.'}
-                  </p>
-                ) : (
-                  courseDoubts.map((d) => (
-                    <div key={d.id} className="p-3 rounded-xl bg-[#F4F6FA] border border-slate-200 text-xs">
-                      <div className="flex items-center justify-between text-[11px] text-slate-500 mb-0.5">
-                        <span className="font-semibold text-[#0A1633]">{d.userName}</span>
-                        <span className="uppercase font-mono-num">{d.status}</span>
-                      </div>
-                      <div className="font-bold text-[#0A1633]">{d.title}</div>
-                      <p className="text-slate-600 mt-1">{d.questionText}</p>
-                    </div>
-                  ))
-                )}
-              </div>
 
-              <form onSubmit={handleSubmitClassroomDoubt} className="p-3 border-t border-slate-200 space-y-2 text-xs">
-                <input
-                  type="text"
-                  required
-                  value={doubtTitle}
-                  onChange={(e) => setDoubtTitle(e.target.value)}
-                  placeholder={lang === 'bn' ? 'প্রশ্নের শিরোনাম...' : 'Doubt title...'}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
-                />
-                <textarea
-                  rows={2}
-                  required
-                  value={doubtText}
-                  onChange={(e) => setDoubtText(e.target.value)}
-                  placeholder={
-                    lang === 'bn'
-                      ? 'আপনার ডাউট বা সমস্যা বিস্তারিত লিখুন...'
-                      : 'Describe your doubt in detail...'
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
-                />
-                <div className="flex items-center justify-between gap-2">
-                  <label className="cursor-pointer inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1D4ED8] truncate">
-                    <Upload className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {doubtFile ? doubtFile.name : lang === 'bn' ? 'ছবি যোগ করুন' : 'Attach Image'}
-                    </span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => setDoubtFile(e.target.files?.[0] || null)}
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    disabled={doubtSending}
-                    className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-semibold shrink-0 disabled:opacity-60"
-                  >
-                    {doubtSending
-                      ? t(lang, 'loading')
-                      : lang === 'bn'
-                        ? 'ডাউট পাঠান'
-                        : 'Submit Doubt'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={toggleFullScreen}
+                  className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'ফুল স্ক্রিন মোড' : 'Expand Full Screen'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Live Chat & Doubt Box Panel */}
+          {(!isFullScreen || showFsChatDrawer) && chatAndDoubtPanel}
         </div>
       </div>
     </div>

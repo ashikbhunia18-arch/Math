@@ -1588,12 +1588,12 @@ export function AdminPanel({
                 <input
                   value={lcRoomName}
                   onChange={(e) => setLcRoomName(e.target.value)}
-                  placeholder="Jitsi Room Name (optional, e.g. NextStep_Class10_Math)"
+                  placeholder="Classroom Code / Topic Tag (optional)"
                   className="px-3 py-2 rounded-lg border border-slate-300 sm:col-span-2"
                 />
               </div>
               <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
-                Schedule Live Class (Inbuilt Jitsi Meet)
+                Schedule Live Class (Inbuilt Camera & Live Studio)
               </button>
             </form>
 
@@ -1617,7 +1617,7 @@ export function AdminPanel({
                         onClick={() => onEnterLiveClass(lc)}
                         className="px-4 py-2 rounded-lg bg-[#0A1633] hover:bg-[#1D4ED8] text-white font-semibold"
                       >
-                        Open Live Classroom & Host Controls
+                        Open Live Camera & Host Studio
                       </button>
                       {isConfirming ? (
                         <span className="inline-flex items-center gap-1.5">

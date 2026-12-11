@@ -9,7 +9,7 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { CheckCircle2, Eye, EyeOff, KeyRound, Mail, X } from 'lucide-react';
-import { auth, googleProvider } from '../firebase/client';
+import { auth, ensureAuthPersistence, googleProvider } from '../firebase/client';
 import { t } from '../i18n/translations';
 import { CLASS_LEVELS, type Language } from '../types/lms';
 import { BrandLogo } from './BrandMark';
@@ -76,6 +76,7 @@ export function AuthModal({
     setLoading(true);
     setErrorMsg('');
     try {
+      await ensureAuthPersistence();
       await signInWithPopup(auth, googleProvider);
       onClose();
     } catch (err) {
@@ -92,6 +93,7 @@ export function AuthModal({
     setInfoMsg('');
     try {
       if (mode === 'login') {
+        await ensureAuthPersistence();
         await signInWithEmailAndPassword(auth, email.trim(), password);
         onClose();
       } else if (mode === 'signup') {
@@ -99,10 +101,11 @@ export function AuthModal({
         if (cleanName.length < 2) {
           throw new Error(lang === 'bn' ? 'অনুগ্রহ করে আপনার পূর্ণ নাম লিখুন।' : 'Please enter your full name.');
         }
+        await ensureAuthPersistence();
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         await updateProfile(cred.user, { displayName: cleanName });
         localStorage.setItem('ns_pending_class', classLevel);
-        await sendEmailVerification(cred.user);
+        await sendEmailVerification(cred.user).catch(() => {});
         setInfoMsg(
           lang === 'bn'
             ? 'অ্যাকাউন্ট তৈরি হয়েছে! আপনার ইমেইলে ভেরিফিকেশন লিংক পাঠানো হয়েছে।'

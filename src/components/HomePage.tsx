@@ -31,6 +31,7 @@ interface HomePageProps {
   lang: Language;
   onToggleLang: (lang: Language) => void;
   user: UserProfile | null;
+  authReady: boolean;
   courses: Course[];
   lessons: Lesson[];
   liveClasses: LiveClass[];
@@ -76,6 +77,7 @@ export function HomePage({
   lang,
   onToggleLang,
   user,
+  authReady,
   courses,
   lessons,
   liveClasses,
@@ -137,7 +139,11 @@ export function HomePage({
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
-            {user ? (
+            {!authReady ? (
+              <div className="px-4 py-2 rounded-lg bg-slate-100 text-slate-500 text-xs font-semibold">
+                {t(lang, 'loading')}
+              </div>
+            ) : user ? (
               (() => {
                 const isVerifiedAdmin =
                   user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
@@ -208,7 +214,7 @@ export function HomePage({
                   {t(lang, 'exploreCourses')}
                   <ArrowRight className="w-4 h-4" />
                 </a>
-                {!user && (
+                {authReady && !user && (
                   <>
                     <button
                       onClick={() => onOpenAuth('signup')}

@@ -46,7 +46,7 @@ import {
 } from './components/MaterialsNotificationsAccount';
 import { StudentDashboard } from './components/StudentDashboard';
 import { SupportView } from './components/SupportView';
-import { auth, db, handleFirestoreError, OperationType } from './firebase/client';
+import { auth, db, ensureAuthPersistence, handleFirestoreError, OperationType } from './firebase/client';
 import { t } from './i18n/translations';
 import {
   ADMIN_EMAIL,
@@ -137,8 +137,9 @@ function MainApp() {
     }
   }, []);
 
-  // Auth Readiness Gate + Admin role verification directly via Firebase Auth
+  // Auth Readiness Gate + Persistent Session Hydration + Admin role verification directly via Firebase Auth
   useEffect(() => {
+    void ensureAuthPersistence();
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUserProfile(null);
@@ -150,28 +151,75 @@ function MainApp() {
       const verifiedRole: 'student' | 'admin' =
         fbUser.email === ADMIN_EMAIL && fbUser.emailVerified ? 'admin' : 'student';
 
+      const pendingClass = localStorage.getItem('ns_pending_class') || 'Class 10';
+      let cachedDisplayPrefs: Partial<UserProfile> = {};
+      try {
+        const rawCache = localStorage.getItem(`ns_profile_${fbUser.uid}`);
+        if (rawCache) cachedDisplayPrefs = JSON.parse(rawCache) as Partial<UserProfile>;
+      } catch {
+        // Ignore malformed local cache
+      }
+
+      // Immediately hydrate baseline profile from Firebase Auth session so slow/offline Firestore reads never look logged out
+      const baselineProfile: UserProfile = {
+        uid: fbUser.uid,
+        displayName:
+          cachedDisplayPrefs.displayName ||
+          fbUser.displayName ||
+          fbUser.email?.split('@')[0] ||
+          'Student',
+        email: fbUser.email || '',
+        photoURL: fbUser.photoURL || '',
+        role: verifiedRole,
+        classLevel: cachedDisplayPrefs.classLevel || pendingClass,
+        phone: cachedDisplayPrefs.phone,
+        preferredLanguage:
+          cachedDisplayPrefs.preferredLanguage === 'en' ||
+          cachedDisplayPrefs.preferredLanguage === 'bn'
+            ? cachedDisplayPrefs.preferredLanguage
+            : lang,
+        emailVerified: verifiedEmailFlag,
+      };
+      setUserProfile(baselineProfile);
+      setAuthReady(true);
+
+      // Restore last active portal view if user returned to app while still signed in
+      const savedView = localStorage.getItem('ns_last_view') as AppView | null;
+      const params = new URLSearchParams(window.location.search);
+      if (!params.get('view') && savedView && savedView !== 'home') {
+        if (savedView.startsWith('admin_') && verifiedRole !== 'admin') {
+          setActiveView('dashboard');
+        } else if (savedView === 'live_classroom') {
+          setActiveView('live_classes');
+        } else if (savedView === 'course_detail') {
+          setActiveView('all_courses');
+        } else {
+          setActiveView(savedView);
+        }
+      }
+
       const userRef = doc(db, 'users', fbUser.uid);
       try {
         const snap = await getDoc(userRef);
-        const pendingClass = localStorage.getItem('ns_pending_class') || 'Class 10';
         if (!snap.exists()) {
-          const newProfile: UserProfile = {
-            uid: fbUser.uid,
-            displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Student',
-            email: fbUser.email || '',
-            photoURL: fbUser.photoURL || '',
-            role: verifiedRole,
-            classLevel: pendingClass,
-            preferredLanguage: lang,
-            emailVerified: verifiedEmailFlag,
-          };
           await setDoc(userRef, {
-            ...newProfile,
+            ...baselineProfile,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
           localStorage.removeItem('ns_pending_class');
-          setUserProfile(newProfile);
+          try {
+            localStorage.setItem(
+              `ns_profile_${fbUser.uid}`,
+              JSON.stringify({
+                displayName: baselineProfile.displayName,
+                classLevel: baselineProfile.classLevel,
+                preferredLanguage: baselineProfile.preferredLanguage,
+              }),
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
         } else {
           const data = snap.data() as UserProfile;
           const syncedRole =
@@ -183,20 +231,33 @@ function MainApp() {
               updatedAt: serverTimestamp(),
             }).catch(() => {});
           }
-          setUserProfile({
+          const mergedProfile: UserProfile = {
             ...data,
             uid: fbUser.uid,
             role: syncedRole,
             emailVerified: verifiedEmailFlag,
-          });
+          };
+          setUserProfile(mergedProfile);
           if (data.preferredLanguage === 'en' || data.preferredLanguage === 'bn') {
             setLang(data.preferredLanguage);
           }
+          try {
+            localStorage.setItem(
+              `ns_profile_${fbUser.uid}`,
+              JSON.stringify({
+                displayName: mergedProfile.displayName,
+                classLevel: mergedProfile.classLevel,
+                phone: mergedProfile.phone,
+                preferredLanguage: mergedProfile.preferredLanguage,
+              }),
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `users/${fbUser.uid}`);
-      } finally {
-        setAuthReady(true);
+        // Keep baseline session alive if Firestore is temporarily offline
+        console.warn('Firestore profile sync deferred:', err);
       }
     });
     return unsub;
@@ -392,15 +453,21 @@ function MainApp() {
       return;
     }
     if (view.startsWith('admin_') && !isVerifiedAdminUser) {
-      setActiveView(userProfile ? 'dashboard' : 'home');
+      const fallbackView = userProfile ? 'dashboard' : 'home';
+      setActiveView(fallbackView);
+      if (userProfile) localStorage.setItem('ns_last_view', fallbackView);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     setActiveView(view);
+    if (userProfile && view !== 'course_detail' && view !== 'live_classroom') {
+      localStorage.setItem('ns_last_view', view);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLogout = async () => {
+    localStorage.removeItem('ns_last_view');
     await signOut(auth);
     setActiveView('home');
     setSelectedCourse(null);
@@ -415,6 +482,7 @@ function MainApp() {
           lang={lang}
           onToggleLang={handleToggleLang}
           user={userProfile}
+          authReady={authReady}
           courses={courses}
           lessons={lessons}
           liveClasses={liveClasses}
