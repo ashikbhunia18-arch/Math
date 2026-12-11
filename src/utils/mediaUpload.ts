@@ -1,5 +1,5 @@
-import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { auth, storage } from '../firebase/client';
+const CLOUDINARY_CLOUD_NAME = 'yur0g98u';
+const CLOUDINARY_UPLOAD_PRESET = '@Math@';
 
 export interface UploadedMediaResult {
   mediaId: string;
@@ -33,7 +33,9 @@ export function validateDirectMediaUrl(rawUrl: string): string {
     throw new Error('URL must start with https:// or http://.');
   }
   if (isYouTubeUrl(trimmed)) {
-    throw new Error('YouTube links are not permitted on NEXT STEP. Use a direct MP4/WebM/HLS or Firebase Storage URL.');
+    throw new Error(
+      'YouTube links are not permitted on NEXT STEP. Upload to Cloudinary or paste a direct MP4/WebM URL.',
+    );
   }
   return trimmed;
 }
@@ -50,25 +52,11 @@ export function resolvePlayableMediaUrl(pathOrUrl?: string): string {
     if (isYouTubeUrl(trimmed)) return '';
     return trimmed;
   }
-  // Legacy /api/media/stream/* paths cannot be served without a custom backend
   return '';
 }
 
-export async function deleteStorageMediaIfApplicable(storagePath?: string): Promise<void> {
-  if (!storagePath) return;
-  try {
-    const isFirebaseUrl = storagePath.includes('firebasestorage.googleapis.com');
-    const isBucketPath =
-      storagePath.startsWith('courses/') ||
-      storagePath.startsWith('recordings/') ||
-      storagePath.startsWith('materials/') ||
-      storagePath.startsWith('uploads/');
-    if (isFirebaseUrl || isBucketPath) {
-      await deleteObject(ref(storage, storagePath));
-    }
-  } catch {
-    // Ignore missing object or external CDN URLs
-  }
+export async function deleteStorageMediaIfApplicable(_storagePath?: string): Promise<void> {
+  // Cloudinary unsigned clients only remove references in Firestore (no server secret required)
 }
 
 export async function sha256Hex(input: string): Promise<string> {
@@ -79,29 +67,17 @@ export async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
-function sanitizeSegment(raw: string): string {
-  return (raw || 'general').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
-}
-
 export async function uploadMediaWithProgress(
   file: File | Blob,
   kind: 'video' | 'recording' | 'material' | 'image',
-  courseId: string,
+  _courseId: string,
   _chapterId: string,
   _isFree: boolean,
   onProgress: (pct: number) => void,
   customFileName?: string,
 ): Promise<UploadedMediaResult> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Please sign in first before uploading files.');
-  }
-
-  const rawName = customFileName || (file instanceof File ? file.name : `${kind}_${Date.now()}.webm`);
-  const safeName = sanitizeSegment(rawName);
-  const safeCourse = sanitizeSegment(courseId);
-  const mediaId = `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-
+  const rawName =
+    customFileName || (file instanceof File ? file.name : `${kind}_${Date.now()}.webm`);
   const mimeType =
     file.type ||
     (kind === 'video'
@@ -112,47 +88,66 @@ export async function uploadMediaWithProgress(
           ? 'application/pdf'
           : 'image/png');
 
-  // Paths align strictly with /storage.rules
-  const objectPath =
-    kind === 'video'
-      ? `courses/${safeCourse}/videos/${mediaId}_${safeName}`
-      : kind === 'recording'
-        ? `recordings/${safeCourse}/${mediaId}_${safeName}`
-        : kind === 'material'
-          ? `materials/${safeCourse}/${mediaId}_${safeName}`
-          : `uploads/${user.uid}/${mediaId}_${safeName}`;
+  const resourceType = kind === 'video' || kind === 'recording' ? 'video' : 'auto';
+  const endpoint = `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/${resourceType}/upload`;
 
-  const storageRef = ref(storage, objectPath);
-  const task = uploadBytesResumable(storageRef, file, { contentType: mimeType });
+  const formData = new FormData();
+  formData.append('file', file, rawName);
+  formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
 
-  const downloadUrl = await new Promise<string>((resolve, reject) => {
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          onProgress(Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100)));
-        }
-      },
-      (err) => {
-        reject(new Error(err.message || 'Firebase Storage upload failed.'));
-      },
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
+  const responseData = await new Promise<{
+    secure_url?: string;
+    public_id?: string;
+    bytes?: number;
+    error?: { message?: string };
+  }>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', endpoint);
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as {
+          secure_url?: string;
+          public_id?: string;
+          bytes?: number;
+          error?: { message?: string };
+        };
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url) {
           onProgress(100);
-          resolve(url);
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error('Failed to resolve download URL.'));
+          resolve(parsed);
+        } else {
+          reject(
+            new Error(
+              parsed.error?.message ||
+                `Cloudinary upload failed (HTTP ${xhr.status}). Verify upload_preset "${CLOUDINARY_UPLOAD_PRESET}" is unsigned.`,
+            ),
+          );
         }
-      },
-    );
+      } catch {
+        reject(new Error(`Cloudinary upload failed (HTTP ${xhr.status}).`));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading to Cloudinary.'));
+    };
+
+    xhr.send(formData);
   });
 
+  const secureUrl = validateDirectMediaUrl(responseData.secure_url || '');
+
   return {
-    mediaId,
-    storagePath: downloadUrl,
+    mediaId: responseData.public_id || `${kind}_${Date.now()}`,
+    storagePath: secureUrl,
     fileName: rawName,
     mimeType,
-    sizeBytes: file.size,
+    sizeBytes: responseData.bytes || file.size,
   };
 }

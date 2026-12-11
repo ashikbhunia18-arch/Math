@@ -15,6 +15,7 @@ import {
 import { auth, db } from '../firebase/client';
 import { resolvePlayableMediaUrl } from '../utils/mediaUpload';
 import { t } from '../i18n/translations';
+import { NextStepVideoPlayer } from './NextStepVideoPlayer';
 import {
   ADMIN_EMAIL,
   CLASS_LEVELS,
@@ -187,7 +188,7 @@ export function RecordedClassesView({
               {t(lang, 'cancel')}
             </button>
           </div>
-          <video src={streamUrl} controls controlsList="nodownload" className="w-full aspect-video bg-black" />
+          <NextStepVideoPlayer src={streamUrl} title={activeRec.title} />
         </div>
       )}
 

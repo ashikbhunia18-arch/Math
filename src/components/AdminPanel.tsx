@@ -76,6 +76,7 @@ import {
   COURSE_SCIENCE_SRC,
   SPLASH_BANNER_SRC,
 } from './BrandMark';
+import { NextStepVideoPlayer } from './NextStepVideoPlayer';
 
 interface AdminPanelProps {
   user: UserProfile;
@@ -169,6 +170,7 @@ export function AdminPanel({
   const [lcTitle, setLcTitle] = useState('');
   const [lcTitleBn, setLcTitleBn] = useState('');
   const [lcTeacher, setLcTeacher] = useState('NEXT STEP Live Faculty');
+  const [lcRoomName, setLcRoomName] = useState('');
   const [lcDateTime, setLcDateTime] = useState('');
 
   // Recording preview state
@@ -779,7 +781,8 @@ export function AdminPanel({
     }
     const resolvedCh = await ensureChapterExists(lcCourseId, lcChapterId);
     const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const roomName = `nextstep_room_${id}`;
+    const cleanedCustom = lcRoomName.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    const roomName = (cleanedCustom || `NextStep_Room_${id}`).slice(0, 120);
     await setDoc(doc(db, 'live_classes', id), {
       id,
       courseId: lcCourseId,
@@ -805,6 +808,7 @@ export function AdminPanel({
     );
     setLcTitle('');
     setLcTitleBn('');
+    setLcRoomName('');
     setStatusMsg('Live class scheduled and students notified.');
   };
 
@@ -1333,7 +1337,7 @@ export function AdminPanel({
               <div>
                 <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admVideoUpload')}</h1>
                 <p className="text-xs text-slate-500 mt-1">
-                  Firebase Cloud Storage Upload or Direct Video URL (MP4, WebM, HLS) — zero YouTube links.
+                  Cloudinary Unsigned Video Upload (yur0g98u) or Direct Video URL (MP4, WebM, HLS) — zero YouTube links.
                 </p>
               </div>
 
@@ -1461,10 +1465,10 @@ export function AdminPanel({
                 className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 {uploadingVideos
-                  ? 'Uploading Video(s)...'
+                  ? 'Uploading Video(s) to Cloudinary...'
                   : replacingLessonId
                     ? 'Replace Video File'
-                    : 'Upload Video(s) to Private Storage'}
+                    : 'Upload Video(s) to Cloudinary'}
               </button>
             </form>
             )}
@@ -1475,7 +1479,7 @@ export function AdminPanel({
                   <span>Admin Video Preview</span>
                   <button onClick={() => setPreviewLessonUrl('')}>Close</button>
                 </div>
-                <video src={previewLessonUrl} controls className="w-full aspect-video bg-black" />
+                <NextStepVideoPlayer src={previewLessonUrl} title="Admin Video Preview" />
               </div>
             )}
 
@@ -1581,9 +1585,15 @@ export function AdminPanel({
                 <input value={lcTitleBn} onChange={(e) => setLcTitleBn(e.target.value)} placeholder="শিরোনাম (বাংলা)" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input value={lcTeacher} onChange={(e) => setLcTeacher(e.target.value)} placeholder="Instructor Name" className="px-3 py-2 rounded-lg border border-slate-300" />
                 <input type="datetime-local" required value={lcDateTime} onChange={(e) => setLcDateTime(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300" />
+                <input
+                  value={lcRoomName}
+                  onChange={(e) => setLcRoomName(e.target.value)}
+                  placeholder="Jitsi Room Name (optional, e.g. NextStep_Class10_Math)"
+                  className="px-3 py-2 rounded-lg border border-slate-300 sm:col-span-2"
+                />
               </div>
               <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold">
-                Schedule Live Class
+                Schedule Live Class (Inbuilt Jitsi Meet)
               </button>
             </form>
 
@@ -1598,7 +1608,7 @@ export function AdminPanel({
                     <div>
                       <div className="font-bold text-[#0A1633]">{lc.title}</div>
                       <div className="text-slate-500 font-mono-num">
-                        {new Date(lc.scheduledAt).toLocaleString()} · Status: {lc.status} · Recording: {lc.recordingStatus}
+                        {new Date(lc.scheduledAt).toLocaleString()} · Room: {lc.roomName} · Status: {lc.status}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1661,7 +1671,7 @@ export function AdminPanel({
                   <span>{recPreviewTitle}</span>
                   <button onClick={() => setRecPreviewUrl('')}>Close</button>
                 </div>
-                <video src={recPreviewUrl} controls className="w-full aspect-video bg-black" />
+                <NextStepVideoPlayer src={recPreviewUrl} title={recPreviewTitle} />
               </div>
             )}
 

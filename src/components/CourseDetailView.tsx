@@ -28,6 +28,7 @@ import {
 } from '../types/lms';
 import { disableProtectedScreen, enableProtectedScreen, isNativeAndroid } from '../utils/capacitorSecurity';
 import { getCourseFallbackThumb } from './CourseCard';
+import { NextStepVideoPlayer } from './NextStepVideoPlayer';
 import { RazorpayCheckoutModal } from './RazorpayCheckoutModal';
 
 interface CourseDetailViewProps {
@@ -71,7 +72,6 @@ export function CourseDetailView({
   const [enrollError, setEnrollError] = useState<string>('');
   const [enrollSuccess, setEnrollSuccess] = useState<string>('');
   const [androidSecureActive, setAndroidSecureActive] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
 
   const isAdmin = Boolean(
@@ -258,10 +258,10 @@ export function CourseDetailView({
     }
   };
 
-  const handleSaveProgress = async (completed = false) => {
-    if (!user || !activeLesson || !videoRef.current) return;
-    const watched = Math.floor(videoRef.current.currentTime || 0);
-    const dur = Math.floor(videoRef.current.duration || activeLesson.durationSeconds || 0);
+  const handleSaveProgress = async (videoEl: HTMLVideoElement, completed = false) => {
+    if (!user || !activeLesson) return;
+    const watched = Math.floor(videoEl.currentTime || 0);
+    const dur = Math.floor(videoEl.duration || activeLesson.durationSeconds || 0);
     if (!completed && Math.abs(watched - lastSavedSecRef.current) < 5) return;
     lastSavedSecRef.current = watched;
 
@@ -490,32 +490,24 @@ export function CourseDetailView({
             </div>
           </div>
 
-          <div
-            className="relative bg-black aspect-video flex items-center justify-center select-none"
-            onContextMenu={(e) => e.preventDefault()}
-          >
+          <div className="bg-black">
             {loadingStream && (
-              <div className="text-sm text-slate-300">{t(lang, 'loading')}</div>
+              <div className="aspect-video flex items-center justify-center text-sm text-slate-300">
+                {t(lang, 'loading')}
+              </div>
             )}
             {streamError && (
-              <div className="p-6 text-center text-sm text-red-300 max-w-md">{streamError}</div>
+              <div className="aspect-video flex items-center justify-center p-6 text-center text-sm text-red-300">
+                {streamError}
+              </div>
             )}
             {streamUrl && !loadingStream && (
-              <>
-                <video
-                  ref={videoRef}
-                  src={streamUrl}
-                  controls
-                  controlsList="nodownload"
-                  disablePictureInPicture
-                  onTimeUpdate={() => handleSaveProgress(false)}
-                  onEnded={() => handleSaveProgress(true)}
-                  className="w-full h-full object-contain"
-                />
-                <div className="pointer-events-none absolute top-4 right-5 text-[11px] font-mono-num text-white/40 select-none">
-                  NEXT STEP
-                </div>
-              </>
+              <NextStepVideoPlayer
+                src={streamUrl}
+                title={activeLesson?.title || activeRecording?.title}
+                onTimeUpdate={(el) => handleSaveProgress(el, false)}
+                onEnded={(el) => handleSaveProgress(el, true)}
+              />
             )}
           </div>
 
