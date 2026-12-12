@@ -286,6 +286,7 @@ export function LiveClassroomView({
 
   // Real-time Firestore listener for live class status & WebRTC sessionId
   useEffect(() => {
+    setLiveState(liveClass);
     const unsub = onSnapshot(
       doc(db, 'live_classes', liveClass.id),
       (snap) => {

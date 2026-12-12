@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BellRing,
@@ -64,6 +64,20 @@ export function HomePage({
   onNavigate,
 }: HomePageProps) {
   const [selectedClass, setSelectedClass] = useState<'all' | string>('all');
+  const [activeSection, setActiveSection] = useState<string>('explore-courses');
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  const scrollToSection = (sectionId: string) => {
+    setActiveSection(sectionId);
+    const el = document.getElementById(sectionId);
+    if (el) {
+      const measuredHeader = headerRef.current?.getBoundingClientRect().height || 0;
+      const headerOffset = measuredHeader > 0 ? measuredHeader + 8 : (window.innerWidth < 768 ? 112 : 76);
+      const currentScroll = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+      const top = el.getBoundingClientRect().top + currentScroll - headerOffset;
+      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    }
+  };
 
   const publishedCourses = useMemo(() => courses.filter((c) => c.isPublished), [courses]);
   const filteredCourses = useMemo(
@@ -89,37 +103,36 @@ export function HomePage({
   return (
     <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] overflow-x-clip">
       {/* 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200">
+      <header ref={headerRef} className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
-          <a href="#top" className="shrink-0">
+          <button
+            type="button"
+            onClick={() => scrollToSection('top')}
+            className="shrink-0 text-left"
+          >
             <BrandLogo size="md" />
-          </a>
+          </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <a
-              href="#explore-courses"
-              className="hover:text-[#0A1633] transition-colors whitespace-nowrap shrink-0"
-            >
-              {t(lang, 'exploreCourses')}
-            </a>
-            <a
-              href="#free-classes"
-              className="hover:text-[#0A1633] transition-colors whitespace-nowrap shrink-0"
-            >
-              {t(lang, 'navFreeClasses')}
-            </a>
-            <a
-              href="#upcoming-live"
-              className="hover:text-[#0A1633] transition-colors whitespace-nowrap shrink-0"
-            >
-              {t(lang, 'navLiveClasses')}
-            </a>
-            <a
-              href="#contact"
-              className="hover:text-[#0A1633] transition-colors whitespace-nowrap shrink-0"
-            >
-              {t(lang, 'navSupport')}
-            </a>
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600" aria-label="Primary navigation">
+            {[
+              { id: 'explore-courses', label: t(lang, 'exploreCourses') },
+              { id: 'free-classes', label: t(lang, 'navFreeClasses') },
+              { id: 'upcoming-live', label: t(lang, 'navLiveClasses') },
+              { id: 'contact', label: t(lang, 'navSupport') },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => scrollToSection(item.id)}
+                className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
+                  activeSection === item.id
+                    ? 'text-[#1D4ED8] border-[#1D4ED8] font-semibold'
+                    : 'text-slate-600 border-transparent hover:text-[#0A1633]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
@@ -154,19 +167,26 @@ export function HomePage({
         </div>
 
         {/* Mobile Quick Section Nav Bar */}
-        <nav className="md:hidden border-t border-slate-100 px-3 py-2 flex items-center gap-4 overflow-x-auto text-xs font-semibold text-slate-600">
-          <a href="#explore-courses" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
-            {t(lang, 'exploreCourses')}
-          </a>
-          <a href="#free-classes" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
-            {t(lang, 'navFreeClasses')}
-          </a>
-          <a href="#upcoming-live" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
-            {t(lang, 'navLiveClasses')}
-          </a>
-          <a href="#contact" className="hover:text-[#1D4ED8] whitespace-nowrap shrink-0">
-            {t(lang, 'navSupport')}
-          </a>
+        <nav className="md:hidden border-t border-slate-100 px-3 py-1.5 flex items-center gap-2 overflow-x-auto text-xs font-semibold text-slate-600" aria-label="Mobile section navigation">
+          {[
+            { id: 'explore-courses', label: t(lang, 'exploreCourses') },
+            { id: 'free-classes', label: t(lang, 'navFreeClasses') },
+            { id: 'upcoming-live', label: t(lang, 'navLiveClasses') },
+            { id: 'contact', label: t(lang, 'navSupport') },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => scrollToSection(item.id)}
+              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                activeSection === item.id
+                  ? 'bg-blue-50 text-[#1D4ED8]'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-[#0A1633]'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
         </nav>
       </header>
 
@@ -209,13 +229,14 @@ export function HomePage({
               </p>
 
               <div className="flex flex-wrap items-center gap-3">
-                <a
-                  href="#explore-courses"
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('explore-courses')}
                   className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#1D4ED8] hover:bg-[#2563EB] text-white text-sm font-semibold transition-colors whitespace-nowrap"
                 >
                   {t(lang, 'exploreCourses')}
                   <ArrowRight className="w-4 h-4" />
-                </a>
+                </button>
                 {authReady && !user && (
                   <>
                     <button
@@ -355,7 +376,7 @@ export function HomePage({
       </section>
 
       {/* Popular Courses & Free Classes Split */}
-      <section id="free-classes" className="scroll-mt-24 bg-white border-y border-slate-200 py-14">
+      <section id="popular-courses" className="scroll-mt-24 bg-white border-y border-slate-200 py-14">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-14">
           <div>
             <div className="flex items-center justify-between mb-6">
@@ -376,7 +397,7 @@ export function HomePage({
             </div>
           </div>
 
-          <div>
+          <div id="free-classes" className="scroll-mt-28">
             <div className="flex items-center justify-between mb-6">
               <div>
                 <h2 className="font-display text-2xl font-bold text-[#0A1633]">
@@ -482,8 +503,12 @@ export function HomePage({
               </p>
             ) : (
               <div className="divide-y divide-slate-100">
-                {upcomingLive.slice(0, 4).map((lc) => {
-                  const courseTitle = courses.find((c) => c.id === lc.courseId)?.title;
+                {upcomingLive.slice(0, 6).map((lc) => {
+                  const matchedCourse = courses.find((c) => c.id === lc.courseId);
+                  const courseTitle =
+                    lang === 'bn' && matchedCourse?.titleBn
+                      ? matchedCourse.titleBn
+                      : matchedCourse?.title;
                   return (
                     <div key={lc.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">
@@ -492,6 +517,7 @@ export function HomePage({
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           {courseTitle && <span className="truncate max-w-[160px] text-[#1D4ED8] font-medium">{courseTitle}</span>}
+                          {lc.teacherName && <span className="truncate max-w-[130px] text-slate-600">{lc.teacherName}</span>}
                           <span className="inline-flex items-center gap-1">
                             <Calendar className="w-3.5 h-3.5 shrink-0" />
                             <span className="font-mono-num">{formatSafeDateTime(lc.scheduledAt, lang)}</span>
@@ -513,6 +539,19 @@ export function HomePage({
                     </div>
                   );
                 })}
+                {upcomingLive.length > 6 && (
+                  <div className="pt-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('live_classes')}
+                      className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+                    >
+                      {lang === 'bn'
+                        ? `আরও ${upcomingLive.length - 6}টি লাইভ ক্লাস দেখুন →`
+                        : `View ${upcomingLive.length - 6} more live classes →`}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

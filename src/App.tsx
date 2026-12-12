@@ -95,6 +95,7 @@ function MainApp() {
   const [syncEpoch, setSyncEpoch] = useState<number>(0);
 
   const trackedLoginUidRef = useRef<string | null>(null);
+  const userDocSeenExistsRef = useRef<string | null>(null);
   const pendingLiveClassRef = useRef<LiveClass | null>(null);
   const pendingViewRef = useRef<AppView | null>(null);
 
@@ -167,6 +168,7 @@ function MainApp() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         trackedLoginUidRef.current = null;
+        userDocSeenExistsRef.current = null;
         setUserProfile(null);
         setAuthReady(true);
         return;
@@ -456,6 +458,38 @@ function MainApp() {
     const unsubs: (() => void)[] = [];
     unsubs.push(
       onSnapshot(
+        doc(db, 'users', uid),
+        (snap) => {
+          if (snap.exists()) {
+            userDocSeenExistsRef.current = uid;
+          } else if (
+            !snap.metadata.fromCache &&
+            userDocSeenExistsRef.current === uid &&
+            userProfile?.email !== ADMIN_EMAIL
+          ) {
+            userDocSeenExistsRef.current = null;
+            try {
+              localStorage.removeItem(`ns_profile_${uid}`);
+              localStorage.removeItem('ns_last_view');
+            } catch {
+              // Ignore storage cleanup errors
+            }
+            void signOut(auth).catch(() => {});
+            setEnrollments([]);
+            setUserProfile(null);
+            setActiveView('home');
+            setDataError(
+              lang === 'bn'
+                ? 'আপনার অ্যাকাউন্টটি অ্যাডমিন দ্বারা সরানো হয়েছে।'
+                : 'Your account has been removed by the Administrator.',
+            );
+          }
+        },
+        (err) => console.warn('User account listener warning:', err),
+      ),
+    );
+    unsubs.push(
+      onSnapshot(
         isVerifiedAdminUser
           ? query(collection(db, 'enrollments'), limit(200))
           : query(collection(db, 'enrollments'), where('userId', '==', uid), limit(100)),
@@ -601,6 +635,8 @@ function MainApp() {
       setAuthModal({ open: true, mode: 'login' });
       return;
     }
+    pendingLiveClassRef.current = null;
+    pendingViewRef.current = null;
     if (view.startsWith('admin_') && !isVerifiedAdminUser) {
       const fallbackView = userProfile ? 'dashboard' : 'home';
       setActiveView(fallbackView);
@@ -685,9 +721,11 @@ function MainApp() {
           initialMode={authModal.mode}
           resetOobCode={authModal.oobCode}
           lang={lang}
-          onClose={() => {
-            pendingLiveClassRef.current = null;
-            pendingViewRef.current = null;
+          onClose={(authenticated) => {
+            if (!authenticated) {
+              pendingLiveClassRef.current = null;
+              pendingViewRef.current = null;
+            }
             setAuthModal({ open: false, mode: 'login' });
           }}
         />
@@ -877,34 +915,110 @@ function MainApp() {
           </div>
         </header>
 
-        {/* Mobile Secondary Drawer */}
+        {/* Mobile Fixed Overlay Navigation Drawer */}
         {mobileDrawerOpen && (
-          <div className="lg:hidden bg-white border-b border-slate-200 px-3 sm:px-4 py-3 grid grid-cols-2 gap-2">
-            {userProfile && (
-              <button
-                type="button"
-                onClick={() => handleNavigate('dashboard')}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0A1633] text-xs font-semibold text-white"
-              >
-                <LayoutDashboard className="w-4 h-4 shrink-0" />
-                <span className="truncate">{t(lang, 'dashboard')}</span>
-              </button>
-            )}
-            {desktopNavItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  type="button"
-                  key={item.id}
-                  onClick={() => handleNavigate(item.id)}
-                  className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#F4F6FA] text-xs font-semibold text-[#0A1633]"
-                >
-                  <Icon className="w-4 h-4 text-[#1D4ED8] shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <>
+            <div
+              className="lg:hidden fixed inset-0 top-14 z-30 bg-[#0A1633]/40 backdrop-blur-[1px]"
+              onClick={() => setMobileDrawerOpen(false)}
+              aria-hidden="true"
+            />
+            <div className="lg:hidden fixed top-14 inset-x-0 z-40 bg-white border-b border-slate-200 shadow-xl max-h-[calc(100vh-7.5rem)] overflow-y-auto px-3 sm:px-4 py-3 space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                {userProfile && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('dashboard')}
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-xs font-semibold ${
+                      activeView === 'dashboard'
+                        ? 'bg-[#0A1633] text-white'
+                        : 'bg-slate-100 text-[#0A1633]'
+                    }`}
+                  >
+                    <LayoutDashboard className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{t(lang, 'dashboard')}</span>
+                  </button>
+                )}
+                {desktopNavItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeView === item.id;
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      onClick={() => handleNavigate(item.id)}
+                      className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-xs font-semibold ${
+                        active
+                          ? 'bg-[#1D4ED8] text-white'
+                          : 'bg-[#F4F6FA] text-[#0A1633] hover:bg-slate-100'
+                      }`}
+                    >
+                      <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-[#1D4ED8]'}`} />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+                {isVerifiedAdminUser && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('admin_dashboard')}
+                    className={`col-span-2 flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-xs font-bold border ${
+                      isAdminView
+                        ? 'bg-[#0A1633] text-white border-[#0A1633]'
+                        : 'border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/50'
+                    }`}
+                  >
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                    <span>{t(lang, 'adminPanel')}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLang('bn')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded ${
+                      lang === 'bn' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
+                    }`}
+                  >
+                    বাংলা
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLang('en')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded ${
+                      lang === 'en' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
+                    }`}
+                  >
+                    EN
+                  </button>
+                </div>
+                {userProfile ? (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 text-xs font-semibold"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>{t(lang, 'logout')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileDrawerOpen(false);
+                      setAuthModal({ open: true, mode: 'login' });
+                    }}
+                    className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
+                  >
+                    {t(lang, 'login')}
+                  </button>
+                )}
+              </div>
+            </div>
+          </>
         )}
 
         {dataError && (
@@ -1192,25 +1306,26 @@ function MainApp() {
       </div>
 
       {/* Bottom Navigation on Mobile: exact 4 requested items (Home, Courses, My Courses, Account) */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-slate-200 grid grid-cols-4 h-16">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-slate-200 grid grid-cols-4 h-16" aria-label="Mobile bottom navigation">
         {[
-          { id: 'home' as AppView, label: t(lang, 'mobHome'), icon: Home },
-          { id: 'all_courses' as AppView, label: t(lang, 'mobCourses'), icon: BookOpen },
-          { id: 'my_courses' as AppView, label: t(lang, 'mobMyCourses'), icon: GraduationCap },
-          { id: 'account' as AppView, label: t(lang, 'mobAccount'), icon: User },
+          { id: 'home' as AppView, label: t(lang, 'mobHome'), icon: Home, match: ['home'] },
+          { id: 'all_courses' as AppView, label: t(lang, 'mobCourses'), icon: BookOpen, match: ['all_courses', 'free_classes', 'course_detail'] },
+          { id: 'my_courses' as AppView, label: t(lang, 'mobMyCourses'), icon: GraduationCap, match: ['my_courses', 'dashboard'] },
+          { id: 'account' as AppView, label: t(lang, 'mobAccount'), icon: User, match: ['account'] },
         ].map((item) => {
           const Icon = item.icon;
-          const active = activeView === item.id;
+          const active = item.match.includes(activeView);
           return (
             <button
+              type="button"
               key={item.id}
               onClick={() => handleNavigate(item.id)}
               className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold ${
-                active ? 'text-[#1D4ED8]' : 'text-slate-500'
+                active ? 'text-[#1D4ED8]' : 'text-slate-500 hover:text-[#0A1633]'
               }`}
             >
               <Icon className="w-5 h-5" />
-              <span>{item.label}</span>
+              <span className="truncate max-w-full px-1">{item.label}</span>
             </button>
           );
         })}
@@ -1221,7 +1336,13 @@ function MainApp() {
         initialMode={authModal.mode}
         resetOobCode={authModal.oobCode}
         lang={lang}
-        onClose={() => setAuthModal({ open: false, mode: 'login' })}
+        onClose={(authenticated) => {
+          if (!authenticated) {
+            pendingLiveClassRef.current = null;
+            pendingViewRef.current = null;
+          }
+          setAuthModal({ open: false, mode: 'login' });
+        }}
       />
     </div>
   );

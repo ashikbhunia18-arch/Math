@@ -20,7 +20,7 @@ interface AuthModalProps {
   initialMode: 'login' | 'signup' | 'forgot' | 'reset';
   resetOobCode?: string;
   lang: Language;
-  onClose: () => void;
+  onClose: (authenticated?: boolean) => void;
 }
 
 export function AuthModal({
@@ -104,7 +104,7 @@ export function AuthModal({
     try {
       await ensureAuthPersistence();
       await signInWithPopup(auth, googleProvider);
-      onClose();
+      onClose(true);
     } catch (err) {
       const code = err instanceof Error ? err.message : String(err);
       const isTopWindow = (() => {
@@ -142,7 +142,7 @@ export function AuthModal({
       if (mode === 'login') {
         await ensureAuthPersistence();
         await signInWithEmailAndPassword(auth, email.trim(), password);
-        onClose();
+        onClose(true);
       } else if (mode === 'signup') {
         const cleanName = displayName.trim();
         if (cleanName.length < 2) {
@@ -158,7 +158,7 @@ export function AuthModal({
             ? 'অ্যাকাউন্ট তৈরি হয়েছে! আপনার ইমেইলে ভেরিফিকেশন লিংক পাঠানো হয়েছে।'
             : 'Account created! A verification link has been sent to your email.',
         );
-        setTimeout(() => onClose(), 1200);
+        setTimeout(() => onClose(true), 1200);
       } else if (mode === 'forgot') {
         await sendPasswordResetEmail(auth, email.trim());
         setInfoMsg(
@@ -191,7 +191,8 @@ export function AuthModal({
         <div className="bg-[#0A1633] px-6 py-5 flex items-center justify-between">
           <BrandLogo dark size="sm" />
           <button
-            onClick={onClose}
+            type="button"
+            onClick={() => onClose(false)}
             aria-label="Close modal"
             className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
           >

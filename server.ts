@@ -830,6 +830,35 @@ async function startServer() {
     res.json({ ok: true, verificationProof: proof });
   });
 
+  app.post('/api/enrollments/admin-revoke', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const userId = sanitizeId(req.body?.userId);
+    const courseId = sanitizeId(req.body?.courseId);
+    if (!userId) {
+      res.status(400).json({ error: 'userId required.' });
+      return;
+    }
+
+    const ledger = readLedger();
+    let removedCount = 0;
+    if (courseId) {
+      const key = `${userId}:${courseId}`;
+      if (ledger.enrollments[key]) {
+        delete ledger.enrollments[key];
+        removedCount += 1;
+      }
+    } else {
+      const prefix = `${userId}:`;
+      for (const key of Object.keys(ledger.enrollments)) {
+        if (key.startsWith(prefix)) {
+          delete ledger.enrollments[key];
+          removedCount += 1;
+        }
+      }
+    }
+    writeLedger(ledger);
+    res.json({ ok: true, removedCount });
+  });
+
   // --- Private Cloud Media Token & HTTP Range Streaming ---
   app.post('/api/media/access-token', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const mediaId = sanitizeId(req.body?.mediaId);

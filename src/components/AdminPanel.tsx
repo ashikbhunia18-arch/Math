@@ -39,7 +39,7 @@ import {
   Users,
   Video,
 } from 'lucide-react';
-import { db } from '../firebase/client';
+import { auth, db } from '../firebase/client';
 import {
   deleteStorageMediaIfApplicable,
   resolvePlayableMediaUrl,
@@ -178,6 +178,8 @@ export function AdminPanel({
   const [lcTeacher, setLcTeacher] = useState('NEXT STEP Live Faculty');
   const [lcRoomName, setLcRoomName] = useState('');
   const [lcDateTime, setLcDateTime] = useState('');
+  const [editingLiveId, setEditingLiveId] = useState<string | null>(null);
+  const [editingLiveTime, setEditingLiveTime] = useState('');
 
   // Recording preview state
   const [recPreviewUrl, setRecPreviewUrl] = useState('');
@@ -929,6 +931,8 @@ export function AdminPanel({
       const id = `lc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const cleanedCustom = lcRoomName.trim().replace(/[^a-zA-Z0-9_-]/g, '');
       const roomName = (cleanedCustom || `NextStep_Room_${id}`).slice(0, 120);
+      const parsedTime = Date.parse(lcDateTime);
+      const isoScheduledAt = Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : lcDateTime;
       await setDoc(doc(db, 'live_classes', id), {
         id,
         courseId: lcCourseId,
@@ -936,7 +940,7 @@ export function AdminPanel({
         title: lcTitle.trim().slice(0, 180),
         titleBn: (lcTitleBn || lcTitle).trim().slice(0, 200),
         teacherName: (lcTeacher.trim() || 'NEXT STEP Live Faculty').slice(0, 100),
-        scheduledAt: lcDateTime,
+        scheduledAt: isoScheduledAt,
         status: 'scheduled',
         roomName,
         recordingStatus: 'idle',
@@ -959,6 +963,43 @@ export function AdminPanel({
       setStatusMsg('Live class scheduled and students notified.');
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Failed to schedule live class.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const toLocalDateTimeValue = (raw: string): string => {
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return raw.slice(0, 16);
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const handleUpdateLiveSchedule = async (lc: LiveClass) => {
+    if (!editingLiveTime) {
+      setErrMsg('Please select a valid date and time.');
+      return;
+    }
+    const ms = Date.parse(editingLiveTime);
+    if (!Number.isFinite(ms)) {
+      setErrMsg('Invalid date/time format.');
+      return;
+    }
+    setBusyAction(`reschedule:${lc.id}`);
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      const nextIso = new Date(ms).toISOString();
+      await updateDoc(doc(db, 'live_classes', lc.id), {
+        scheduledAt: nextIso,
+        updatedAt: serverTimestamp(),
+      });
+      setEditingLiveId(null);
+      setEditingLiveTime('');
+      setStatusMsg(`Updated schedule for "${lc.title}" to ${formatSafeDateTime(nextIso, lang)}.`);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to update class schedule.');
     } finally {
       setBusyAction(null);
     }
@@ -1019,6 +1060,78 @@ export function AdminPanel({
       setStatusMsg('Student enrolled manually.');
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const revokeServerEnrollment = async (userId: string, courseId?: string) => {
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    await fetch('/api/enrollments/admin-revoke', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ userId, ...(courseId ? { courseId } : {}) }),
+    }).catch(() => {});
+  };
+
+  const handleRemoveEnrollment = async (enr: Enrollment) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    const key = `enr:${enr.id}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      await deleteDoc(doc(db, 'enrollments', enr.id));
+      await revokeServerEnrollment(enr.userId, enr.courseId);
+      setConfirmDeleteKey(null);
+      const stuLabel = students.find((s) => s.uid === enr.userId)?.displayName || enr.userId;
+      const courseLabel = courses.find((c) => c.id === enr.courseId)?.title || enr.courseId;
+      setStatusMsg(
+        lang === 'bn'
+          ? `"${stuLabel}"-কে "${courseLabel}" কোর্স থেকে সরানো হয়েছে।`
+          : `Removed "${stuLabel}" from "${courseLabel}".`,
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to remove enrollment.');
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  const handleRemoveStudent = async (targetUser: UserProfile) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    if (targetUser.uid === user.uid || targetUser.email === ADMIN_EMAIL) {
+      setErrMsg(
+        lang === 'bn'
+          ? 'অ্যাডমিন অ্যাকাউন্ট এখান থেকে সরানো যাবে না।'
+          : 'The Admin account cannot be removed.',
+      );
+      setConfirmDeleteKey(null);
+      return;
+    }
+    const key = `user:${targetUser.uid}`;
+    setDeletingKey(key);
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      const userEnrollments = enrollments.filter((e) => e.userId === targetUser.uid);
+      await Promise.all(
+        userEnrollments.map((e) => deleteDoc(doc(db, 'enrollments', e.id))),
+      );
+      await deleteDoc(doc(db, 'users', targetUser.uid));
+      await revokeServerEnrollment(targetUser.uid);
+      setConfirmDeleteKey(null);
+      setStatusMsg(
+        lang === 'bn'
+          ? `"${targetUser.displayName}" (${targetUser.email})-কে সফলভাবে সরানো হয়েছে।`
+          : `Removed user "${targetUser.displayName}" (${targetUser.email}) and their course enrollments.`,
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to remove user.');
+    } finally {
+      setDeletingKey(null);
     }
   };
 
@@ -1237,6 +1350,32 @@ export function AdminPanel({
     { id: 'admin_profile', label: t(lang, 'admProfile'), icon: ShieldCheck },
   ];
 
+  const isVerifiedAdmin =
+    user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified === true;
+
+  if (!isVerifiedAdmin) {
+    return (
+      <div className="bg-white border border-red-200 rounded-2xl p-8 max-w-lg mx-auto text-center space-y-3">
+        <ShieldCheck className="w-8 h-8 text-red-600 mx-auto" />
+        <h2 className="font-display text-lg font-bold text-[#0A1633]">
+          {lang === 'bn' ? 'অ্যাক্সেস সংরক্ষিত (Access Restricted)' : 'Access Restricted'}
+        </h2>
+        <p className="text-xs text-slate-600">
+          {lang === 'bn'
+            ? 'এই অ্যাডমিন প্যানেল ও লগইন তথ্য শুধুমাত্র যাচাইকৃত অ্যাডমিন অ্যাকাউন্টের জন্য সংরক্ষিত।'
+            : 'This Admin Console and login activity data are restricted exclusively to the verified Admin account.'}
+        </p>
+        <button
+          type="button"
+          onClick={() => onNavigate('dashboard')}
+          className="px-4 py-2 rounded-lg bg-[#0A1633] text-white text-xs font-semibold"
+        >
+          {t(lang, 'dashboard')}
+        </button>
+      </div>
+    );
+  }
+
   const vChapters = chapters.filter((c) => c.courseId === vCourseId);
   const lcChapters = chapters.filter((c) => c.courseId === lcCourseId);
   const mChapters = chapters.filter((c) => c.courseId === mCourseId);
@@ -1244,7 +1383,7 @@ export function AdminPanel({
   return (
     <div className="grid lg:grid-cols-12 gap-6 items-start">
       {/* 16-item Admin Navigation */}
-      <aside className="lg:col-span-3 bg-[#0A1633] text-white rounded-2xl p-3 space-y-1">
+      <aside className="lg:col-span-3 lg:sticky lg:top-20 bg-[#0A1633] text-white rounded-2xl p-3 space-y-1">
         <div className="px-3 py-2.5 border-b border-white/10 mb-2">
           <div className="text-xs text-blue-300 font-semibold">ADMIN CONSOLE</div>
           <div className="text-xs text-slate-300 truncate">{user.email}</div>
@@ -1255,6 +1394,7 @@ export function AdminPanel({
             const active = activeView === item.id;
             return (
               <button
+                type="button"
                 key={item.id}
                 onClick={() => onNavigate(item.id)}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-left transition-colors ${
@@ -1971,6 +2111,45 @@ export function AdminPanel({
                       >
                         Open Live Camera & Host Studio
                       </button>
+                      {editingLiveId === lc.id ? (
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="datetime-local"
+                            value={editingLiveTime}
+                            onChange={(e) => setEditingLiveTime(e.target.value)}
+                            className="px-2.5 py-1.5 rounded-lg border border-[#1D4ED8] bg-white text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyAction === `reschedule:${lc.id}`}
+                            onClick={() => handleUpdateLiveSchedule(lc)}
+                            className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold disabled:opacity-50"
+                          >
+                            {busyAction === `reschedule:${lc.id}` ? 'Saving...' : 'Save Time'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingLiveId(null);
+                              setEditingLiveTime('');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 font-semibold"
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingLiveId(lc.id);
+                            setEditingLiveTime(toLocalDateTimeValue(lc.scheduledAt));
+                          }}
+                          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-[#0A1633] hover:border-[#1D4ED8] font-semibold"
+                        >
+                          {lang === 'bn' ? 'সময় পরিবর্তন' : 'Edit Schedule'}
+                        </button>
+                      )}
                       {isConfirming ? (
                         <span className="inline-flex items-center gap-1.5">
                           <button
@@ -2189,52 +2368,135 @@ export function AdminPanel({
                         <th className="py-2.5 px-3">{lang === 'bn' ? 'সর্বশেষ লগইন' : 'Last Login'}</th>
                         <th className="py-2.5 px-3">{lang === 'bn' ? 'মোট' : 'Count'}</th>
                         <th className="py-2.5 px-3">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
+                        <th className="py-2.5 px-3">{lang === 'bn' ? 'কোর্স' : 'Enrolled'}</th>
+                        <th className="py-2.5 px-3 text-right">{lang === 'bn' ? 'অ্যাকশন' : 'Action'}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredStudents.map((s) => (
-                        <tr key={s.uid} className="hover:bg-slate-50">
-                          <td className="py-2.5 px-3 font-semibold text-[#0A1633] whitespace-nowrap">
-                            {s.displayName}
-                            {s.role === 'admin' && (
-                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#0A1633] text-white text-[10px]">
-                                Admin
+                      {filteredStudents.map((s) => {
+                        const isSelfOrAdmin = s.uid === user.uid || s.email === ADMIN_EMAIL || s.role === 'admin';
+                        const stuEnrollments = enrollments.filter((e) => e.userId === s.uid && e.status === 'active');
+                        const userDelKey = `user:${s.uid}`;
+                        const isConfirmingUserDel = confirmDeleteKey === userDelKey;
+                        const isDeletingUser = deletingKey === userDelKey;
+                        return (
+                          <tr key={s.uid} className="hover:bg-slate-50 align-top">
+                            <td className="py-2.5 px-3 font-semibold text-[#0A1633] whitespace-nowrap">
+                              {s.displayName}
+                              {s.role === 'admin' && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#0A1633] text-white text-[10px]">
+                                  Admin
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-num text-slate-700">{s.email}</td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`px-2 py-0.5 rounded font-semibold ${
+                                  s.authProvider === 'google'
+                                    ? 'bg-blue-50 text-[#1D4ED8]'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {s.authProvider === 'google' ? 'Google' : 'Email'}
                               </span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono-num text-slate-700">{s.email}</td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span
-                              className={`px-2 py-0.5 rounded font-semibold ${
-                                s.authProvider === 'google'
-                                  ? 'bg-blue-50 text-[#1D4ED8]'
-                                  : 'bg-slate-100 text-slate-700'
-                              }`}
-                            >
-                              {s.authProvider === 'google' ? 'Google' : 'Email'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">{s.classLevel || '-'}</td>
-                          <td className="py-2.5 px-3 font-mono-num text-slate-600 whitespace-nowrap">
-                            <span className="inline-flex items-center gap-1">
-                              <Clock className="w-3 h-3 text-slate-400" />
-                              {formatSafeDateTime(s.lastLoginAt || s.updatedAt || s.createdAt, lang)}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 font-mono-num font-bold text-[#0A1633]">
-                            {s.loginCount || 1}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span
-                              className={`font-semibold ${
-                                s.emailVerified ? 'text-emerald-700' : 'text-amber-700'
-                              }`}
-                            >
-                              {s.emailVerified ? 'Verified' : 'Pending'}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">{s.classLevel || '-'}</td>
+                            <td className="py-2.5 px-3 font-mono-num text-slate-600 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-slate-400" />
+                                {formatSafeDateTime(s.lastLoginAt || s.updatedAt || s.createdAt, lang)}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-num font-bold text-[#0A1633]">
+                              {s.loginCount || 1}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`font-semibold ${
+                                  s.emailVerified ? 'text-emerald-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {s.emailVerified ? 'Verified' : 'Pending'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 min-w-[150px]">
+                              {stuEnrollments.length === 0 ? (
+                                <span className="text-slate-400">-</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {stuEnrollments.map((enr) => {
+                                    const cName = courses.find((c) => c.id === enr.courseId)?.title || enr.courseId;
+                                    const enrDelKey = `enr:${enr.id}`;
+                                    return (
+                                      <span
+                                        key={enr.id}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-[#0A1633] border border-blue-200 text-[11px]"
+                                      >
+                                        <span className="truncate max-w-[110px]">{cName}</span>
+                                        {confirmDeleteKey === enrDelKey ? (
+                                          <button
+                                            type="button"
+                                            disabled={deletingKey === enrDelKey}
+                                            onClick={() => handleRemoveEnrollment(enr)}
+                                            className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold"
+                                          >
+                                            {lang === 'bn' ? 'নিশ্চিত' : 'Yes'}
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            title={lang === 'bn' ? 'কোর্স থেকে সরান' : 'Remove from course'}
+                                            onClick={() => setConfirmDeleteKey(enrDelKey)}
+                                            className="text-red-600 hover:text-red-800 font-bold leading-none"
+                                          >
+                                            ×
+                                          </button>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              {!isSelfOrAdmin && (
+                                isConfirmingUserDel ? (
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={isDeletingUser}
+                                      onClick={() => handleRemoveStudent(s)}
+                                      className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-semibold disabled:opacity-50"
+                                    >
+                                      {isDeletingUser
+                                        ? (lang === 'bn' ? 'সরানো হচ্ছে...' : 'Removing...')
+                                        : (lang === 'bn' ? 'নিশ্চিত' : 'Confirm')}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isDeletingUser}
+                                      onClick={() => setConfirmDeleteKey(null)}
+                                      className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold"
+                                    >
+                                      {lang === 'bn' ? 'বাতিল' : 'Cancel'}
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteKey(userDelKey)}
+                                    className="px-2.5 py-1 rounded border border-red-200 bg-white text-red-600 hover:bg-red-50 text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    {lang === 'bn' ? 'ব্যবহারকারী সরান' : 'Remove'}
+                                  </button>
+                                )
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2263,15 +2525,66 @@ export function AdminPanel({
             </form>
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2 text-xs">
-              {enrollments.map((enr) => (
-                <div key={enr.id} className="py-2 border-b border-slate-100 flex justify-between items-center">
-                  <span>
-                    {students.find((s) => s.uid === enr.userId)?.email || enr.userId} →{' '}
-                    {courses.find((c) => c.id === enr.courseId)?.title || enr.courseId} ({enr.source})
-                  </span>
-                  <span className="font-semibold">{enr.status}</span>
+              {enrollments.length === 0 ? (
+                <div className="py-6 text-center text-slate-500">
+                  {lang === 'bn' ? 'এখনো কোনো কোর্স এনরোলমেন্ট নেই।' : 'No course enrollments yet.'}
                 </div>
-              ))}
+              ) : (
+                enrollments.map((enr) => {
+                  const stu = students.find((s) => s.uid === enr.userId);
+                  const crs = courses.find((c) => c.id === enr.courseId);
+                  const delKey = `enr:${enr.id}`;
+                  const isConfirming = confirmDeleteKey === delKey;
+                  const isDeleting = deletingKey === delKey;
+                  return (
+                    <div key={enr.id} className="py-2.5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-[#0A1633]">{stu?.displayName || enr.userId}</span>
+                        {stu?.email && <span className="text-slate-500 ml-1.5 font-mono-num">({stu.email})</span>}
+                        <span className="mx-1.5 text-slate-400">→</span>
+                        <span className="font-semibold text-[#1D4ED8]">{crs?.title || enr.courseId}</span>
+                        <span className="ml-1.5 text-slate-500">({enr.source})</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className={`px-2 py-0.5 rounded font-semibold ${enr.status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
+                          {enr.status}
+                        </span>
+                        {isConfirming ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => handleRemoveEnrollment(enr)}
+                              className="px-2.5 py-1 rounded bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
+                            >
+                              {isDeleting
+                                ? (lang === 'bn' ? 'সরানো হচ্ছে...' : 'Removing...')
+                                : (lang === 'bn' ? 'নিশ্চিত' : 'Confirm')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteKey(null)}
+                              className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-semibold"
+                            >
+                              {lang === 'bn' ? 'বাতিল' : 'Cancel'}
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKey(delKey)}
+                            className="px-2.5 py-1 rounded border border-red-200 bg-white text-red-600 hover:bg-red-50 text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {lang === 'bn' ? 'কোর্স থেকে সরান' : 'Remove'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         )}
@@ -2324,7 +2637,7 @@ export function AdminPanel({
             <h1 className="font-display text-xl font-bold text-[#0A1633]">{t(lang, 'admDoubts')}</h1>
             {doubts.map((d) => (
               <div key={d.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                <div className="flex justify-between items-start gap-4">
+                <div className="flex flex-col sm:flex-row justify-between items-start gap-3">
                   <div>
                     <div className="text-xs text-slate-500">{d.userName} · Status: {d.status}</div>
                     <h3 className="text-sm font-bold text-[#0A1633]">{d.title}</h3>
