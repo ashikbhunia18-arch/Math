@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
@@ -980,6 +983,212 @@ async function startServer() {
       writeLedger(ledger);
     }
     res.json({ ok: true });
+  });
+
+  // --- Strictly Admin-Only Video Download (Saves to Phone Gallery / Downloads) ---
+  const isPrivateOrLoopbackHost = (hostname: string): boolean => {
+    const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+      return true;
+    }
+    const ipVer = net.isIP(h);
+    if (ipVer === 4) {
+      const parts = h.split('.').map(Number);
+      if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+      if (parts[0] === 169 && parts[1] === 254) return true;
+      if (parts[0] === 192 && parts[1] === 168) return true;
+      if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    } else if (ipVer === 6) {
+      if (h === '::1' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
+    }
+    return false;
+  };
+
+  const toCloudinaryMp4Url = (rawUrl: string): string | null => {
+    try {
+      const u = new URL(rawUrl);
+      if (!u.hostname.endsWith('res.cloudinary.com') || !u.pathname.includes('/video/upload/')) {
+        return null;
+      }
+      if (/\.(webm|mkv|avi|mov)(\?.*)?$/i.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/\.(webm|mkv|avi|mov)$/i, '.mp4');
+        return u.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const sanitizeDownloadFileName = (rawTitle: string, fallbackExt: string): string => {
+    const base = rawTitle
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, '_')
+      .replace(/^[._]+|[._]+$/g, '')
+      .slice(0, 80) || 'next_step_video';
+    const cleanExt = fallbackExt.startsWith('.') ? fallbackExt : `.${fallbackExt}`;
+    return base.toLowerCase().endsWith(cleanExt.toLowerCase()) ? base : `${base}${cleanExt}`;
+  };
+
+  app.post('/api/media/admin-download-token', sensitiveLimiter, requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const source = String(req.body?.source || '').trim();
+      const title = String(req.body?.title || 'next_step_video').trim().slice(0, 120);
+      if (!source || source.length > 2000) {
+        res.status(400).json({ error: 'Valid video source required.' });
+        return;
+      }
+
+      let mode: 'local' | 'remote' = 'remote';
+      let localMediaId = '';
+      let remoteUrl = '';
+      let ext = '.mp4';
+
+      const localMatch = source.match(/^\/api\/media\/stream\/([a-zA-Z0-9_\-]+)$/);
+      if (localMatch) {
+        mode = 'local';
+        localMediaId = sanitizeId(localMatch[1]);
+        const ledger = readLedger();
+        const media = ledger.media[localMediaId];
+        if (!media || !fs.existsSync(media.diskPath)) {
+          res.status(404).json({ error: 'Video file not found on server.' });
+          return;
+        }
+        ext = path.extname(media.diskPath) || '.mp4';
+      } else {
+        let parsed: URL;
+        try {
+          parsed = new URL(source);
+        } catch {
+          res.status(400).json({ error: 'Invalid video URL.' });
+          return;
+        }
+        if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || isPrivateOrLoopbackHost(parsed.hostname)) {
+          res.status(400).json({ error: 'Unsupported or restricted video host.' });
+          return;
+        }
+        const cloudinaryMp4 = toCloudinaryMp4Url(parsed.toString());
+        remoteUrl = cloudinaryMp4 || parsed.toString();
+        const urlExt = path.extname(new URL(remoteUrl).pathname).toLowerCase();
+        if (['.mp4', '.webm', '.mov', '.m4v', '.mkv'].includes(urlExt)) {
+          ext = urlExt;
+        }
+      }
+
+      const fileName = sanitizeDownloadFileName(title, ext);
+      const exp = Date.now() + 5 * 60 * 1000;
+      const payload = JSON.stringify({
+        purpose: 'ADMIN_DOWNLOAD',
+        uid: req.user!.uid,
+        mode,
+        localMediaId,
+        remoteUrl,
+        fallbackRemoteUrl: remoteUrl !== source && mode === 'remote' ? source : '',
+        fileName,
+        exp,
+      });
+      const encodedPayload = Buffer.from(payload, 'utf8').toString('base64url');
+      const sig = signHmac(`ADMIN_DOWNLOAD:${encodedPayload}`);
+      const token = `${encodedPayload}.${sig}`;
+      res.json({
+        downloadUrl: `/api/media/admin-download?token=${encodeURIComponent(token)}`,
+        fileName,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to prepare admin download.' });
+    }
+  });
+
+  app.get('/api/media/admin-download', async (req: Request, res: Response) => {
+    try {
+      const tokenRaw = String(req.query.token || '');
+      const dotIdx = tokenRaw.lastIndexOf('.');
+      if (dotIdx <= 0) {
+        res.status(401).json({ error: 'Admin download token required.' });
+        return;
+      }
+      const encodedPayload = tokenRaw.slice(0, dotIdx);
+      const sig = tokenRaw.slice(dotIdx + 1);
+      const expected = signHmac(`ADMIN_DOWNLOAD:${encodedPayload}`);
+      if (!safeEqualHex(expected, sig)) {
+        res.status(403).json({ error: 'Invalid admin download signature.' });
+        return;
+      }
+
+      const decoded = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
+        purpose: string;
+        uid: string;
+        mode: 'local' | 'remote';
+        localMediaId: string;
+        remoteUrl: string;
+        fallbackRemoteUrl?: string;
+        fileName: string;
+        exp: number;
+      };
+      if (decoded.purpose !== 'ADMIN_DOWNLOAD' || Date.now() > decoded.exp) {
+        res.status(403).json({ error: 'Admin download link expired. Please click Download again.' });
+        return;
+      }
+
+      const asciiFileName =
+        decoded.fileName
+          .replace(/[^\x20-\x7E]/g, '')
+          .replace(/["\\;]/g, '_')
+          .replace(/^_+|_+$/g, '') || 'next_step_video.mp4';
+      const finalAsciiName = /\.[a-z0-9]{2,5}$/i.test(asciiFileName)
+        ? asciiFileName
+        : `${asciiFileName}${path.extname(decoded.fileName) || '.mp4'}`;
+      const encodedUtf8Name = encodeURIComponent(decoded.fileName);
+
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${finalAsciiName}"; filename*=UTF-8''${encodedUtf8Name}`,
+      );
+
+      if (decoded.mode === 'local') {
+        const ledger = readLedger();
+        const media = ledger.media[sanitizeId(decoded.localMediaId)];
+        if (!media || !media.diskPath.startsWith(MEDIA_ROOT + path.sep) || !fs.existsSync(media.diskPath)) {
+          res.status(404).json({ error: 'Media file not found.' });
+          return;
+        }
+        const stat = fs.statSync(media.diskPath);
+        res.setHeader('Content-Type', media.mimeType || 'video/mp4');
+        res.setHeader('Content-Length', String(stat.size));
+        fs.createReadStream(media.diskPath).pipe(res);
+        return;
+      }
+
+      const fetchCandidate = async (candidateUrl: string): Promise<globalThis.Response | null> => {
+        const u = new URL(candidateUrl);
+        if ((u.protocol !== 'https:' && u.protocol !== 'http:') || isPrivateOrLoopbackHost(u.hostname)) {
+          return null;
+        }
+        const upstream = await fetch(u.toString(), { redirect: 'follow' });
+        if (!upstream.ok || !upstream.body) return null;
+        return upstream;
+      };
+
+      let upstreamRes = await fetchCandidate(decoded.remoteUrl);
+      if (!upstreamRes && decoded.fallbackRemoteUrl) {
+        upstreamRes = await fetchCandidate(decoded.fallbackRemoteUrl);
+      }
+      if (!upstreamRes || !upstreamRes.body) {
+        res.status(502).json({ error: 'Unable to fetch video file for download.' });
+        return;
+      }
+
+      const contentType = upstreamRes.headers.get('content-type') || 'video/mp4';
+      const contentLen = upstreamRes.headers.get('content-length');
+      res.setHeader('Content-Type', contentType.startsWith('video/') ? contentType : 'video/mp4');
+      if (contentLen) res.setHeader('Content-Length', contentLen);
+
+      Readable.fromWeb(upstreamRes.body as unknown as NodeWebReadableStream).pipe(res);
+    } catch {
+      res.status(403).json({ error: 'Unauthorized download request.' });
+    }
   });
 
   // --- LiveKit Classroom & Automatic Egress Recording ---

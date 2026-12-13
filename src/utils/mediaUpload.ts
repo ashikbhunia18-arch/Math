@@ -59,6 +59,49 @@ export async function deleteStorageMediaIfApplicable(_storagePath?: string): Pro
   // Cloudinary unsigned clients only remove references in Firestore (no server secret required)
 }
 
+export async function triggerAdminVideoDownload(
+  storagePath: string,
+  title: string,
+  idToken: string,
+): Promise<string> {
+  const cleanSource = (storagePath || '').trim();
+  if (!cleanSource) {
+    throw new Error('Video source is unavailable for download.');
+  }
+  const resp = await fetch('/api/media/admin-download-token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      source: cleanSource,
+      title: (title || 'next_step_video').trim(),
+    }),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    downloadUrl?: string;
+    fileName?: string;
+    error?: string;
+  };
+  if (!resp.ok || !data.downloadUrl) {
+    throw new Error(data.error || 'Only Admin can download saved videos.');
+  }
+
+  const link = document.createElement('a');
+  link.href = data.downloadUrl;
+  link.download = data.fileName || 'next_step_video.mp4';
+  link.rel = 'noopener noreferrer';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => {
+    link.remove();
+  }, 1500);
+
+  return data.fileName || 'next_step_video.mp4';
+}
+
 export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', bytes);

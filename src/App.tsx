@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import {
   AlertCircle,
+  ArrowLeft,
   Bell,
   BookOpen,
   GraduationCap,
@@ -98,6 +99,8 @@ function MainApp() {
   const userDocSeenExistsRef = useRef<string | null>(null);
   const pendingLiveClassRef = useRef<LiveClass | null>(null);
   const pendingViewRef = useRef<AppView | null>(null);
+  const pendingCourseIdRef = useRef<string | null>(null);
+  const historyDepthRef = useRef<number>(0);
 
   // Firestore Collections State
   const [courses, setCourses] = useState<Course[]>([]);
@@ -115,6 +118,85 @@ function MainApp() {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [settings, setSettings] = useState<WebsiteSettings | null>(null);
+
+  const activeViewRef = useRef<AppView>(activeView);
+  const selectedCourseRef = useRef<Course | null>(selectedCourse);
+  const activeLiveClassRef = useRef<LiveClass | null>(activeLiveClass);
+  const userProfileRef = useRef<UserProfile | null>(userProfile);
+  const coursesRef = useRef<Course[]>(courses);
+  const liveClassesRef = useRef<LiveClass[]>(liveClasses);
+  const authModalOpenRef = useRef<boolean>(authModal.open);
+
+  activeViewRef.current = activeView;
+  selectedCourseRef.current = selectedCourse;
+  activeLiveClassRef.current = activeLiveClass;
+  userProfileRef.current = userProfile;
+  coursesRef.current = courses;
+  liveClassesRef.current = liveClasses;
+  authModalOpenRef.current = authModal.open;
+
+  const buildHistoryUrl = (view: AppView, courseId?: string | null) => {
+    const url = new URL(window.location.href);
+    if (view === 'home') {
+      url.searchParams.delete('view');
+      url.searchParams.delete('course');
+    } else {
+      url.searchParams.set('view', view);
+      if (view === 'course_detail' && courseId) {
+        url.searchParams.set('course', courseId);
+      } else {
+        url.searchParams.delete('course');
+      }
+    }
+    return url.toString();
+  };
+
+  const syncHistoryEntry = (
+    view: AppView,
+    options?: { courseId?: string | null; liveClassId?: string | null; authModalOpen?: boolean; replace?: boolean },
+  ) => {
+    const courseId = options?.courseId ?? null;
+    const liveClassId = options?.liveClassId ?? null;
+    const state = {
+      ns: true,
+      view,
+      courseId,
+      liveClassId,
+      authModal: Boolean(options?.authModalOpen),
+    };
+    const nextUrl = buildHistoryUrl(view, courseId);
+    if (options?.replace) {
+      window.history.replaceState(state, '', nextUrl);
+    } else {
+      window.history.pushState(state, '', nextUrl);
+      historyDepthRef.current += 1;
+    }
+  };
+
+  const openAuthModal = (mode: 'login' | 'signup' | 'forgot' | 'reset', oobCode?: string) => {
+    setMobileDrawerOpen(false);
+    if (!authModalOpenRef.current) {
+      syncHistoryEntry(activeViewRef.current, {
+        courseId: selectedCourseRef.current?.id || null,
+        liveClassId: activeLiveClassRef.current?.id || null,
+        authModalOpen: true,
+      });
+    }
+    setAuthModal({ open: true, mode, oobCode });
+  };
+
+  const closeAuthModal = (authenticated?: boolean) => {
+    if (!authenticated) {
+      pendingLiveClassRef.current = null;
+      pendingViewRef.current = null;
+      if (window.history.state?.authModal && historyDepthRef.current > 0) {
+        setAuthModal({ open: false, mode: 'login' });
+        window.history.back();
+        return;
+      }
+    }
+    setAuthModal({ open: false, mode: 'login' });
+  };
 
   const handleToggleLang = (nextLang: Language) => {
     setLang(nextLang);
@@ -137,26 +219,110 @@ function MainApp() {
     if (ogUrl) ogUrl.content = currentUrl;
   }, [lang, activeView, selectedCourse]);
 
-  // Detect password reset oobCode or deep-link view in URL
+  // Detect password reset oobCode or deep-link view in URL + initialize HTML5 History Back navigation
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('mode') === 'resetPassword' && params.get('oobCode')) {
       setAuthModal({ open: true, mode: 'reset', oobCode: params.get('oobCode') || '' });
     }
     const rawView = params.get('view');
+    const rawCourseId = params.get('course');
+    let initialView: AppView = 'home';
+
     if (rawView === 'courses' || rawView === 'all_courses') {
+      initialView = 'all_courses';
       setActiveView('all_courses');
     } else if (rawView === 'free_classes') {
+      initialView = 'free_classes';
       setActiveView('free_classes');
+    } else if (rawView === 'live_classes') {
+      initialView = 'live_classes';
+      setActiveView('live_classes');
+    } else if (rawView === 'support') {
+      initialView = 'support';
+      setActiveView('support');
+    } else if (rawView === 'course_detail' && rawCourseId) {
+      pendingCourseIdRef.current = rawCourseId;
+      initialView = 'all_courses';
+      setActiveView('all_courses');
     } else if (
-      rawView === 'live_classes' ||
       rawView === 'my_courses' ||
       rawView === 'doubts' ||
-      rawView === 'support' ||
       rawView === 'dashboard'
     ) {
       pendingViewRef.current = rawView;
     }
+
+    syncHistoryEntry(initialView, { replace: true });
+
+    const onPopState = (event: PopStateEvent) => {
+      historyDepthRef.current = Math.max(0, historyDepthRef.current - 1);
+      setMobileDrawerOpen(false);
+      const st = event.state as {
+        ns?: boolean;
+        view?: AppView;
+        courseId?: string | null;
+        liveClassId?: string | null;
+        authModal?: boolean;
+      } | null;
+
+      if (!st || !st.ns) {
+        setAuthModal({ open: false, mode: 'login' });
+        setSelectedCourse(null);
+        setActiveLiveClass(null);
+        setActiveView('home');
+        return;
+      }
+
+      if (!st.authModal) {
+        setAuthModal({ open: false, mode: 'login' });
+      }
+
+      let targetView: AppView = st.view || 'home';
+      const u = userProfileRef.current;
+      const verifiedAdmin = Boolean(u && u.role === 'admin' && u.email === ADMIN_EMAIL && u.emailVerified);
+      const needsAuth =
+        targetView !== 'home' &&
+        targetView !== 'all_courses' &&
+        targetView !== 'free_classes' &&
+        targetView !== 'live_classes' &&
+        targetView !== 'support' &&
+        targetView !== 'course_detail';
+
+      if ((!u && needsAuth) || (targetView.startsWith('admin_') && !verifiedAdmin)) {
+        targetView = u ? 'dashboard' : 'home';
+      }
+
+      if (targetView === 'course_detail' && st.courseId) {
+        const found = coursesRef.current.find((c) => c.id === st.courseId);
+        if (found) {
+          setSelectedCourse(found);
+        } else {
+          targetView = 'all_courses';
+          setSelectedCourse(null);
+        }
+      } else {
+        setSelectedCourse(null);
+      }
+
+      if (targetView === 'live_classroom' && st.liveClassId && u) {
+        const foundLc = liveClassesRef.current.find((lc) => lc.id === st.liveClassId);
+        if (foundLc) {
+          setActiveLiveClass(foundLc);
+        } else {
+          targetView = 'live_classes';
+          setActiveLiveClass(null);
+        }
+      } else {
+        setActiveLiveClass(null);
+      }
+
+      setActiveView(targetView);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   // Auth Readiness Gate + Persistent Session Hydration + Admin role verification + Login tracking
@@ -231,29 +397,39 @@ function MainApp() {
       setAuthReady(true);
 
       // Priority 1: Enter pending live class if user clicked "Join Live" before logging in
+      const hadAuthModalHistory = Boolean(window.history.state?.authModal);
       if (pendingLiveClassRef.current) {
         const targetLc = pendingLiveClassRef.current;
         pendingLiveClassRef.current = null;
         setActiveLiveClass(targetLc);
         setActiveView('live_classroom');
+        syncHistoryEntry('live_classroom', { liveClassId: targetLc.id, replace: hadAuthModalHistory });
       } else if (pendingViewRef.current) {
         const nextView = pendingViewRef.current;
         pendingViewRef.current = null;
         setActiveView(nextView);
+        syncHistoryEntry(nextView, { replace: hadAuthModalHistory });
       } else {
         // Restore last active portal view if user returned to app while still signed in
         const savedView = localStorage.getItem('ns_last_view') as AppView | null;
         const params = new URLSearchParams(window.location.search);
         if (!params.get('view') && savedView && savedView !== 'home') {
+          let restored: AppView = savedView;
           if (savedView.startsWith('admin_') && verifiedRole !== 'admin') {
-            setActiveView('dashboard');
+            restored = 'dashboard';
           } else if (savedView === 'live_classroom') {
-            setActiveView('live_classes');
+            restored = 'live_classes';
           } else if (savedView === 'course_detail') {
-            setActiveView('all_courses');
-          } else {
-            setActiveView(savedView);
+            restored = 'all_courses';
           }
+          setActiveView(restored);
+          syncHistoryEntry(restored, { replace: hadAuthModalHistory });
+        } else if (hadAuthModalHistory) {
+          syncHistoryEntry(activeViewRef.current, {
+            courseId: selectedCourseRef.current?.id || null,
+            liveClassId: activeLiveClassRef.current?.id || null,
+            replace: true,
+          });
         }
       }
 
@@ -377,8 +553,18 @@ function MainApp() {
     const unsubCourses = onSnapshot(
       coursesQuery,
       (snap) => {
-        setCourses(snap.docs.map((d) => d.data() as Course));
+        const loaded = snap.docs.map((d) => d.data() as Course);
+        setCourses(loaded);
         setCatalogLoading(false);
+        if (pendingCourseIdRef.current) {
+          const match = loaded.find((c) => c.id === pendingCourseIdRef.current);
+          pendingCourseIdRef.current = null;
+          if (match) {
+            setSelectedCourse(match);
+            setActiveView('course_detail');
+            syncHistoryEntry('course_detail', { courseId: match.id, replace: true });
+          }
+        }
       },
       (err) => {
         setCatalogLoading(false);
@@ -602,8 +788,10 @@ function MainApp() {
   };
 
   const handleSelectCourse = (course: Course) => {
+    setMobileDrawerOpen(false);
     setSelectedCourse(course);
     setActiveView('course_detail');
+    syncHistoryEntry('course_detail', { courseId: course.id });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -611,16 +799,28 @@ function MainApp() {
     setMobileDrawerOpen(false);
     if (!userProfile) {
       pendingLiveClassRef.current = lc;
-      setAuthModal({ open: true, mode: 'login' });
+      openAuthModal('login');
       return;
     }
     setActiveLiveClass(lc);
     setActiveView('live_classroom');
+    syncHistoryEntry('live_classroom', { liveClassId: lc.id });
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleGoBack = () => {
+    setMobileDrawerOpen(false);
+    if (historyDepthRef.current > 0) {
+      window.history.back();
+      return;
+    }
+    handleNavigate(userProfile ? 'dashboard' : 'home');
   };
 
   const handleNavigate = (view: AppView) => {
     setMobileDrawerOpen(false);
+    const prevView = activeView;
+    const prevCourseId = selectedCourse?.id || null;
     if (view !== 'course_detail') setSelectedCourse(null);
     if (view !== 'live_classroom') setActiveLiveClass(null);
 
@@ -629,10 +829,12 @@ function MainApp() {
       view !== 'home' &&
       view !== 'all_courses' &&
       view !== 'free_classes' &&
+      view !== 'live_classes' &&
+      view !== 'support' &&
       view !== 'course_detail'
     ) {
       pendingViewRef.current = view;
-      setAuthModal({ open: true, mode: 'login' });
+      openAuthModal('login');
       return;
     }
     pendingLiveClassRef.current = null;
@@ -640,11 +842,17 @@ function MainApp() {
     if (view.startsWith('admin_') && !isVerifiedAdminUser) {
       const fallbackView = userProfile ? 'dashboard' : 'home';
       setActiveView(fallbackView);
+      if (fallbackView !== prevView) {
+        syncHistoryEntry(fallbackView);
+      }
       if (userProfile) localStorage.setItem('ns_last_view', fallbackView);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     setActiveView(view);
+    if (view !== prevView || prevCourseId !== null) {
+      syncHistoryEntry(view);
+    }
     if (userProfile && view !== 'course_detail' && view !== 'live_classroom') {
       localStorage.setItem('ns_last_view', view);
     }
@@ -660,6 +868,8 @@ function MainApp() {
       setActiveView('home');
       setSelectedCourse(null);
       setActiveLiveClass(null);
+      historyDepthRef.current = 0;
+      syncHistoryEntry('home', { replace: true });
     } catch (err) {
       setDataError(
         err instanceof Error
@@ -711,23 +921,18 @@ function MainApp() {
           announcements={announcements}
           enrolledCourseIds={enrolledCourseIds}
           settings={settings}
-          onOpenAuth={(mode) => setAuthModal({ open: true, mode })}
+          onOpenAuth={(mode) => openAuthModal(mode)}
           onSelectCourse={handleSelectCourse}
           onJoinLiveClass={handleJoinLiveClass}
           onNavigate={handleNavigate}
+          onLogout={handleLogout}
         />
         <AuthModal
           isOpen={authModal.open}
           initialMode={authModal.mode}
           resetOobCode={authModal.oobCode}
           lang={lang}
-          onClose={(authenticated) => {
-            if (!authenticated) {
-              pendingLiveClassRef.current = null;
-              pendingViewRef.current = null;
-            }
-            setAuthModal({ open: false, mode: 'login' });
-          }}
+          onClose={closeAuthModal}
         />
       </>
     );
@@ -847,7 +1052,7 @@ function MainApp() {
           ) : (
             <button
               type="button"
-              onClick={() => setAuthModal({ open: true, mode: 'login' })}
+              onClick={() => openAuthModal('login')}
               className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
             >
               {t(lang, 'login')}
@@ -858,8 +1063,8 @@ function MainApp() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Compact Mobile / Context Header */}
-        <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between lg:justify-end gap-2 sm:gap-4 sticky top-0 z-30">
+        {/* Compact Mobile & Desktop Top Context Navigation Bar */}
+        <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-1.5 sm:gap-2 lg:hidden min-w-0">
             <button
               type="button"
@@ -869,10 +1074,51 @@ function MainApp() {
             >
               {mobileDrawerOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
+            <button
+              type="button"
+              onClick={handleGoBack}
+              className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 shrink-0"
+              aria-label="Back"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
             <button type="button" onClick={() => handleNavigate('home')} className="shrink-0">
               <BrandLogo size="sm" />
             </button>
           </div>
+
+          <nav className="hidden lg:flex items-center gap-1.5 min-w-0" aria-label="Portal top navigation">
+            <button
+              type="button"
+              onClick={handleGoBack}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-[#0A1633] mr-1"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'পিছনে' : 'Back'}</span>
+            </button>
+            {(
+              [
+                { id: 'home', label: t(lang, 'navHome') },
+                { id: 'all_courses', label: t(lang, 'navAllCourses') },
+                { id: 'free_classes', label: t(lang, 'navFreeClasses') },
+                { id: 'live_classes', label: t(lang, 'navLiveClasses') },
+                { id: 'support', label: t(lang, 'navSupport') },
+              ] as { id: AppView; label: string }[]
+            ).map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                onClick={() => handleNavigate(item.id)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                  activeView === item.id
+                    ? 'bg-blue-50 text-[#1D4ED8]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-[#0A1633]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
             {userProfile ? (
@@ -906,7 +1152,7 @@ function MainApp() {
             ) : (
               <button
                 type="button"
-                onClick={() => setAuthModal({ open: true, mode: 'login' })}
+                onClick={() => openAuthModal('login')}
                 className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold whitespace-nowrap"
               >
                 {t(lang, 'login')}
@@ -1007,10 +1253,7 @@ function MainApp() {
                 ) : (
                   <button
                     type="button"
-                    onClick={() => {
-                      setMobileDrawerOpen(false);
-                      setAuthModal({ open: true, mode: 'login' });
-                    }}
+                    onClick={() => openAuthModal('login')}
                     className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
                   >
                     {t(lang, 'login')}
@@ -1135,8 +1378,8 @@ function MainApp() {
               )}
               user={userProfile}
               lang={lang}
-              onBack={() => handleNavigate(userProfile ? 'all_courses' : 'home')}
-              onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}
+              onBack={handleGoBack}
+              onRequireAuth={() => openAuthModal('login')}
               onEnrolled={upsertLocalEnrollment}
               onOpenMyCourses={() => handleNavigate('my_courses')}
             />
@@ -1163,10 +1406,14 @@ function MainApp() {
             />
           )}
 
-          {activeView === 'live_classes' && userProfile && (
+          {activeView === 'live_classes' && (
             <div className="space-y-6">
               <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'navLiveClasses')}</h1>
-              {sortedLiveClasses.length === 0 ? (
+              {catalogLoading && sortedLiveClasses.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
+                  {t(lang, 'loading')}
+                </div>
+              ) : sortedLiveClasses.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
                   {lang === 'bn' ? 'কোনো লাইভ ক্লাস নির্ধারিত নেই।' : 'No live classes scheduled right now.'}
                 </div>
@@ -1267,8 +1514,46 @@ function MainApp() {
             <NotificationsView lang={lang} notifications={notifications} user={userProfile} />
           )}
 
-          {activeView === 'support' && userProfile && (
-            <SupportView user={userProfile} lang={lang} tickets={tickets} />
+          {activeView === 'support' && (
+            userProfile ? (
+              <SupportView user={userProfile} lang={lang} tickets={tickets} />
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 max-w-2xl space-y-4">
+                <h1 className="font-display text-2xl font-bold text-[#0A1633]">{t(lang, 'navSupport')}</h1>
+                <p className="text-sm text-slate-600">
+                  {lang === 'bn'
+                    ? 'যেকোনো প্রশ্ন বা সহায়তার জন্য সরাসরি যোগাযোগ করুন অথবা লগইন করে সাপোর্ট টিকেট পাঠান।'
+                    : 'Reach out directly using our support contact details or log in to send a support ticket.'}
+                </p>
+                <div className="space-y-2 text-sm text-[#0A1633] bg-[#F4F6FA] rounded-xl p-4 border border-slate-200">
+                  {(settings ? settings.supportEmail?.trim() : ADMIN_EMAIL) && (
+                    <div>
+                      <span className="font-semibold">{lang === 'bn' ? 'ইমেইল:' : 'Email:'}</span>{' '}
+                      <span className="font-mono-num">{settings ? settings.supportEmail?.trim() : ADMIN_EMAIL}</span>
+                    </div>
+                  )}
+                  {settings?.supportPhone?.trim() && (
+                    <div>
+                      <span className="font-semibold">{lang === 'bn' ? 'ফোন:' : 'Phone:'}</span>{' '}
+                      <span className="font-mono-num">{settings.supportPhone.trim()}</span>
+                    </div>
+                  )}
+                  {settings?.officeAddress?.trim() && (
+                    <div>
+                      <span className="font-semibold">{lang === 'bn' ? 'ঠিকানা:' : 'Address:'}</span>{' '}
+                      <span>{settings.officeAddress.trim()}</span>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openAuthModal('login')}
+                  className="px-5 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold"
+                >
+                  {lang === 'bn' ? 'সাপোর্ট টিকেট পাঠাতে লগইন করুন' : 'Login to Submit Support Ticket'}
+                </button>
+              </div>
+            )
           )}
 
           {activeView === 'account' && userProfile && (
@@ -1336,13 +1621,7 @@ function MainApp() {
         initialMode={authModal.mode}
         resetOobCode={authModal.oobCode}
         lang={lang}
-        onClose={(authenticated) => {
-          if (!authenticated) {
-            pendingLiveClassRef.current = null;
-            pendingViewRef.current = null;
-          }
-          setAuthModal({ open: false, mode: 'login' });
-        }}
+        onClose={closeAuthModal}
       />
     </div>
   );

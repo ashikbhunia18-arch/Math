@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -20,6 +20,7 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Download,
   Eye,
   FileText,
   FolderPlus,
@@ -44,6 +45,7 @@ import {
   deleteStorageMediaIfApplicable,
   resolvePlayableMediaUrl,
   sha256Hex,
+  triggerAdminVideoDownload,
   uploadMediaWithProgress,
   validateDirectMediaUrl,
 } from '../utils/mediaUpload';
@@ -123,6 +125,7 @@ export function AdminPanel({
   settings,
   onEnterLiveClass,
 }: AdminPanelProps) {
+  const adminMainRef = useRef<HTMLDivElement | null>(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
 
@@ -852,6 +855,45 @@ export function AdminPanel({
     }
   };
 
+  const handleAdminDownloadVideo = async (
+    key: string,
+    storagePath: string | undefined,
+    title: string,
+  ) => {
+    if (user.role !== 'admin' || user.email !== ADMIN_EMAIL || !user.emailVerified) return;
+    if (!storagePath) {
+      setErrMsg(
+        lang === 'bn'
+          ? 'ডাউনলোডের জন্য কোনো ভিডিও ফাইল পাওয়া যায়নি।'
+          : 'No saved video file found to download.',
+      );
+      return;
+    }
+    setErrMsg('');
+    setStatusMsg('');
+    setBusyAction(key);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        throw new Error(
+          lang === 'bn'
+            ? 'ডাউনলোড করতে অ্যাডমিন হিসেবে পুনরায় লগইন করুন।'
+            : 'Please re-authenticate as Admin to download.',
+        );
+      }
+      const savedName = await triggerAdminVideoDownload(storagePath, title, token);
+      setStatusMsg(
+        lang === 'bn'
+          ? `"${savedName}" ডাউনলোড শুরু হয়েছে — ফোনের গ্যালারি বা Downloads ফোল্ডারে সেভ হবে।`
+          : `Downloading "${savedName}" — your device will save it to Downloads / Gallery.`,
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to download video.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const stripPartSuffix = (text: string): string =>
     text
       .trim()
@@ -1396,7 +1438,18 @@ export function AdminPanel({
               <button
                 type="button"
                 key={item.id}
-                onClick={() => onNavigate(item.id)}
+                onClick={() => {
+                  onNavigate(item.id);
+                  if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                    requestAnimationFrame(() => {
+                      const el = adminMainRef.current;
+                      if (el) {
+                        const top = el.getBoundingClientRect().top + window.scrollY - 68;
+                        window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+                      }
+                    });
+                  }
+                }}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-left transition-colors ${
                   active ? 'bg-[#1D4ED8] text-white' : 'text-slate-300 hover:bg-white/10 hover:text-white'
                 }`}
@@ -1410,7 +1463,7 @@ export function AdminPanel({
       </aside>
 
       {/* Admin Main Content */}
-      <div className="lg:col-span-9 space-y-6">
+      <div ref={adminMainRef} className="lg:col-span-9 space-y-6">
         {statusMsg && (
           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4" />
@@ -1978,7 +2031,7 @@ export function AdminPanel({
                             {courses.find((c) => c.id === l.courseId)?.title || l.courseId} · {l.videoFileName || 'video'}
                           </div>
                         </div>
-                        <div className="flex items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
                           <button
                             type="button"
                             onClick={() => handlePreviewMedia(l.videoStoragePath, l.courseId, setPreviewLessonUrl)}
@@ -1986,6 +2039,25 @@ export function AdminPanel({
                           >
                             <Eye className="w-3.5 h-3.5" /> Preview
                           </button>
+                          {l.videoStoragePath && (
+                            <button
+                              type="button"
+                              disabled={busyAction === `dl_lesson:${l.id}`}
+                              onClick={() =>
+                                handleAdminDownloadVideo(
+                                  `dl_lesson:${l.id}`,
+                                  l.videoStoragePath,
+                                  l.title,
+                                )
+                              }
+                              className="text-emerald-700 hover:text-emerald-800 font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              {busyAction === `dl_lesson:${l.id}`
+                                ? (lang === 'bn' ? 'প্রস্তুত হচ্ছে...' : 'Preparing...')
+                                : (lang === 'bn' ? 'ডাউনলোড' : 'Download')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setReplacingLessonId(l.id)}
@@ -2095,6 +2167,7 @@ export function AdminPanel({
                 const delKey = `live:${lc.id}`;
                 const isConfirming = confirmDeleteKey === delKey;
                 const isDeleting = deletingKey === delKey;
+                const linkedRecording = recordings.find((r) => r.liveClassId === lc.id && r.storagePath);
                 return (
                   <div key={lc.id} className="p-3.5 rounded-xl bg-[#F4F6FA] flex flex-wrap items-center justify-between gap-3 text-xs">
                     <div className="min-w-0">
@@ -2111,6 +2184,25 @@ export function AdminPanel({
                       >
                         Open Live Camera & Host Studio
                       </button>
+                      {linkedRecording?.storagePath && (
+                        <button
+                          type="button"
+                          disabled={busyAction === `dl_live_rec:${lc.id}`}
+                          onClick={() =>
+                            handleAdminDownloadVideo(
+                              `dl_live_rec:${lc.id}`,
+                              linkedRecording.storagePath,
+                              linkedRecording.title || lc.title,
+                            )
+                          }
+                          className="px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {busyAction === `dl_live_rec:${lc.id}`
+                            ? (lang === 'bn' ? 'প্রস্তুত হচ্ছে...' : 'Preparing...')
+                            : (lang === 'bn' ? 'রেকর্ডিং ডাউনলোড' : 'Download Recording')}
+                        </button>
+                      )}
                       {editingLiveId === lc.id ? (
                         <span className="inline-flex flex-wrap items-center gap-1.5">
                           <input
@@ -2240,6 +2332,25 @@ export function AdminPanel({
                             className="px-3 py-1.5 rounded-lg border border-slate-300 font-semibold"
                           >
                             Preview
+                          </button>
+                        )}
+                        {rec.storagePath && (
+                          <button
+                            type="button"
+                            disabled={busyAction === `dl_rec:${rec.id}`}
+                            onClick={() =>
+                              handleAdminDownloadVideo(
+                                `dl_rec:${rec.id}`,
+                                rec.storagePath,
+                                rec.title,
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            {busyAction === `dl_rec:${rec.id}`
+                              ? (lang === 'bn' ? 'প্রস্তুত হচ্ছে...' : 'Preparing...')
+                              : (lang === 'bn' ? 'গ্যালারিতে সেভ' : 'Save to Gallery')}
                           </button>
                         )}
                         {rec.status === 'completed' && (

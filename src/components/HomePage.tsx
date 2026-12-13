@@ -1,16 +1,28 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Bell,
   BellRing,
+  BookOpen,
   Calendar,
   Globe,
+  GraduationCap,
+  HelpCircle,
+  Home,
+  LayoutDashboard,
+  LifeBuoy,
+  LogOut,
   Mail,
   MapPin,
+  Menu,
   Phone,
   Play,
   Radio,
   ShieldCheck,
+  Sparkles,
+  User,
   Video,
+  X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { formatSafeDateTime, sortLiveClasses } from '../utils/liveClassUtils';
@@ -18,6 +30,7 @@ import {
   ADMIN_EMAIL,
   CLASS_LEVELS,
   type Announcement,
+  type AppView,
   type Course,
   type Language,
   type Lesson,
@@ -43,7 +56,8 @@ interface HomePageProps {
   onOpenAuth: (mode: 'login' | 'signup') => void;
   onSelectCourse: (course: Course) => void;
   onJoinLiveClass: (liveClass: LiveClass) => void;
-  onNavigate: (view: 'dashboard' | 'all_courses' | 'free_classes' | 'live_classes' | 'support' | 'admin_dashboard') => void;
+  onNavigate: (view: AppView) => void;
+  onLogout?: () => void;
 }
 
 export function HomePage({
@@ -62,13 +76,17 @@ export function HomePage({
   onSelectCourse,
   onJoinLiveClass,
   onNavigate,
+  onLogout,
 }: HomePageProps) {
   const [selectedClass, setSelectedClass] = useState<'all' | string>('all');
-  const [activeSection, setActiveSection] = useState<string>('explore-courses');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const headerRef = useRef<HTMLElement | null>(null);
 
   const scrollToSection = (sectionId: string) => {
-    setActiveSection(sectionId);
+    if (sectionId === 'top') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     const el = document.getElementById(sectionId);
     if (el) {
       const measuredHeader = headerRef.current?.getBoundingClientRect().height || 0;
@@ -78,6 +96,19 @@ export function HomePage({
       window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
     }
   };
+
+  const handleNavClick = (view: AppView) => {
+    setMobileMenuOpen(false);
+    if (view === 'home') {
+      scrollToSection('top');
+    } else {
+      onNavigate(view);
+    }
+  };
+
+  const isVerifiedAdmin = Boolean(
+    user && user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified,
+  );
 
   const publishedCourses = useMemo(() => courses.filter((c) => c.isPublished), [courses]);
   const filteredCourses = useMemo(
@@ -100,34 +131,65 @@ export function HomePage({
   );
   const latestLessons = useMemo(() => [...lessons].slice(0, 4), [lessons]);
 
+  const topNavItems: { id: AppView; label: string }[] = [
+    { id: 'home', label: t(lang, 'navHome') },
+    { id: 'all_courses', label: t(lang, 'navAllCourses') },
+    { id: 'free_classes', label: t(lang, 'navFreeClasses') },
+    { id: 'live_classes', label: t(lang, 'navLiveClasses') },
+    { id: 'support', label: t(lang, 'navSupport') },
+  ];
+
+  const drawerNavItems: {
+    id: AppView;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'home', label: t(lang, 'navHome'), icon: Home },
+    { id: 'all_courses', label: t(lang, 'navAllCourses'), icon: BookOpen },
+    { id: 'my_courses', label: t(lang, 'navMyCourses'), icon: GraduationCap },
+    { id: 'live_classes', label: t(lang, 'navLiveClasses'), icon: Radio },
+    { id: 'recorded_classes', label: t(lang, 'navRecordedClasses'), icon: Video },
+    { id: 'free_classes', label: t(lang, 'navFreeClasses'), icon: Sparkles },
+    { id: 'doubts', label: t(lang, 'navDoubts'), icon: HelpCircle },
+    { id: 'study_materials', label: t(lang, 'navMaterials'), icon: LayoutDashboard },
+    { id: 'notifications', label: t(lang, 'navNotifications'), icon: Bell },
+    { id: 'support', label: t(lang, 'navSupport'), icon: LifeBuoy },
+    { id: 'account', label: t(lang, 'navAccount'), icon: User },
+  ];
+
   return (
-    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] overflow-x-clip">
+    <div className="min-h-screen bg-[#F4F6FA] text-[#0A1633] overflow-x-clip pb-20 lg:pb-0">
       {/* 3-Zone Top Bar Contract */}
       <header ref={headerRef} className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
-          <button
-            type="button"
-            onClick={() => scrollToSection('top')}
-            className="shrink-0 text-left"
-          >
-            <BrandLogo size="md" />
-          </button>
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-8">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100 text-[#0A1633] shrink-0"
+              aria-label="Menu"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavClick('home')}
+              className="shrink-0 text-left"
+            >
+              <BrandLogo size="md" />
+            </button>
+          </div>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600" aria-label="Primary navigation">
-            {[
-              { id: 'explore-courses', label: t(lang, 'exploreCourses') },
-              { id: 'free-classes', label: t(lang, 'navFreeClasses') },
-              { id: 'upcoming-live', label: t(lang, 'navLiveClasses') },
-              { id: 'contact', label: t(lang, 'navSupport') },
-            ].map((item) => (
+          <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600" aria-label="Primary navigation">
+            {topNavItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => scrollToSection(item.id)}
+                onClick={() => handleNavClick(item.id)}
                 className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
-                  activeSection === item.id
+                  item.id === 'home'
                     ? 'text-[#1D4ED8] border-[#1D4ED8] font-semibold'
-                    : 'text-slate-600 border-transparent hover:text-[#0A1633]'
+                    : 'text-slate-600 border-transparent hover:text-[#0A1633] hover:border-slate-300'
                 }`}
               >
                 {item.label}
@@ -141,19 +203,13 @@ export function HomePage({
                 {t(lang, 'loading')}
               </div>
             ) : user ? (
-              (() => {
-                const isVerifiedAdmin =
-                  user.role === 'admin' && user.email === ADMIN_EMAIL && user.emailVerified;
-                return (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate(isVerifiedAdmin ? 'admin_dashboard' : 'dashboard')}
-                    className="px-3 sm:px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    {isVerifiedAdmin ? t(lang, 'adminPanel') : t(lang, 'dashboard')}
-                  </button>
-                );
-              })()
+              <button
+                type="button"
+                onClick={() => handleNavClick(isVerifiedAdmin ? 'admin_dashboard' : 'dashboard')}
+                className="px-3 sm:px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+              >
+                {isVerifiedAdmin ? t(lang, 'adminPanel') : t(lang, 'dashboard')}
+              </button>
             ) : (
               <button
                 type="button"
@@ -166,20 +222,15 @@ export function HomePage({
           </div>
         </div>
 
-        {/* Mobile Quick Section Nav Bar */}
-        <nav className="md:hidden border-t border-slate-100 px-3 py-1.5 flex items-center gap-2 overflow-x-auto text-xs font-semibold text-slate-600" aria-label="Mobile section navigation">
-          {[
-            { id: 'explore-courses', label: t(lang, 'exploreCourses') },
-            { id: 'free-classes', label: t(lang, 'navFreeClasses') },
-            { id: 'upcoming-live', label: t(lang, 'navLiveClasses') },
-            { id: 'contact', label: t(lang, 'navSupport') },
-          ].map((item) => (
+        {/* Mobile / Tablet Quick Nav Bar */}
+        <nav className="lg:hidden border-t border-slate-100 px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto text-xs font-semibold text-slate-600" aria-label="Mobile section navigation">
+          {topNavItems.map((item) => (
             <button
               key={item.id}
               type="button"
-              onClick={() => scrollToSection(item.id)}
+              onClick={() => handleNavClick(item.id)}
               className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors ${
-                activeSection === item.id
+                item.id === 'home'
                   ? 'bg-blue-50 text-[#1D4ED8]'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-[#0A1633]'
               }`}
@@ -189,6 +240,107 @@ export function HomePage({
           ))}
         </nav>
       </header>
+
+      {/* Mobile Overlay Navigation Drawer on Homepage */}
+      {mobileMenuOpen && (
+        <>
+          <div
+            className="lg:hidden fixed inset-0 top-16 z-40 bg-[#0A1633]/40 backdrop-blur-[1px]"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="lg:hidden fixed top-16 inset-x-0 z-50 bg-white border-b border-slate-200 shadow-xl max-h-[calc(100vh-8rem)] overflow-y-auto px-3 sm:px-4 py-3 space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('dashboard')}
+                  className="flex items-center gap-2 px-3 py-2.5 rounded-lg text-xs font-semibold bg-slate-100 text-[#0A1633]"
+                >
+                  <LayoutDashboard className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{t(lang, 'dashboard')}</span>
+                </button>
+              )}
+              {drawerNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = item.id === 'home';
+                return (
+                  <button
+                    type="button"
+                    key={item.id}
+                    onClick={() => handleNavClick(item.id)}
+                    className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-xs font-semibold ${
+                      active
+                        ? 'bg-[#1D4ED8] text-white'
+                        : 'bg-[#F4F6FA] text-[#0A1633] hover:bg-slate-100'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-[#1D4ED8]'}`} />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+              {isVerifiedAdmin && (
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('admin_dashboard')}
+                  className="col-span-2 flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-xs font-bold border border-[#1D4ED8] text-[#1D4ED8] bg-blue-50/50"
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>{t(lang, 'adminPanel')}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => onToggleLang('bn')}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded ${
+                    lang === 'bn' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
+                  }`}
+                >
+                  বাংলা
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleLang('en')}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded ${
+                    lang === 'en' ? 'bg-white text-[#0A1633]' : 'text-slate-600'
+                  }`}
+                >
+                  EN
+                </button>
+              </div>
+              {user && onLogout ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onLogout();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 text-xs font-semibold"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{t(lang, 'logout')}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenAuth('login');
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
+                >
+                  {t(lang, 'login')}
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
 
       {/* Hero Banner */}
       <section id="top" className="bg-[#0A1633] text-white border-b border-[#122452]">
@@ -659,6 +811,31 @@ export function HomePage({
           </div>
         </div>
       </footer>
+
+      {/* Mobile Bottom Navigation Bar on Homepage */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-slate-200 grid grid-cols-4 h-16" aria-label="Mobile bottom navigation">
+        {[
+          { id: 'home' as AppView, label: t(lang, 'mobHome'), icon: Home, active: true },
+          { id: 'all_courses' as AppView, label: t(lang, 'mobCourses'), icon: BookOpen, active: false },
+          { id: 'my_courses' as AppView, label: t(lang, 'mobMyCourses'), icon: GraduationCap, active: false },
+          { id: 'account' as AppView, label: t(lang, 'mobAccount'), icon: User, active: false },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              type="button"
+              key={item.id}
+              onClick={() => handleNavClick(item.id)}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold ${
+                item.active ? 'text-[#1D4ED8]' : 'text-slate-500 hover:text-[#0A1633]'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span className="truncate max-w-full px-1">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }
